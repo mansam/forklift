@@ -13,6 +13,7 @@ import (
 	vspheremodel "github.com/kubev2v/forklift/pkg/controller/provider/model/vsphere"
 	"github.com/kubev2v/forklift/pkg/controller/provider/web"
 	model "github.com/kubev2v/forklift/pkg/controller/provider/web/vsphere"
+	"github.com/kubev2v/forklift/pkg/copyappliancetemplate/version"
 	liberr "github.com/kubev2v/forklift/pkg/lib/error"
 	"github.com/kubev2v/forklift/pkg/settings"
 )
@@ -52,7 +53,8 @@ func (r *Builder) Check(cat *api.CopyApplianceTemplate) (*api.CopyAppliance, err
 	if err != nil {
 		return nil, err
 	}
-	appliance.Name = CheckName(cat)
+	// Reserve the same name on each create to prevent duplicate checks.
+	appliance.Name = checkPrefix + string(cat.UID)
 	appliance.Namespace = cat.Namespace
 	appliance.Labels = map[string]string{
 		api.LabelApp:                      api.AppForklift,
@@ -61,11 +63,6 @@ func (r *Builder) Check(cat *api.CopyApplianceTemplate) (*api.CopyAppliance, err
 		api.LabelCopyApplianceTemplateUID: string(cat.UID),
 	}
 	return appliance, nil
-}
-
-// CheckName returns the single check appliance name reserved for a template UID.
-func CheckName(cat *api.CopyApplianceTemplate) string {
-	return checkPrefix + string(cat.UID)
 }
 
 func (r *Builder) build(copyApplianceTemplate *api.CopyApplianceTemplate) (*api.CopyAppliance, error) {
@@ -81,7 +78,7 @@ func (r *Builder) build(copyApplianceTemplate *api.CopyApplianceTemplate) (*api.
 				settings.CopyApplianceContainerImage)
 	}
 	// The setup pod pulls the image without registry credentials or cluster-local DNS.
-	if !isPullSpec(Settings.ContainerImage) {
+	if !version.ValidApplianceImage(Settings.ContainerImage) {
 		return nil, liberr.New(
 			"the copy appliance container image must be a fully qualified pull spec; set "+
 				settings.CopyApplianceContainerImage,

@@ -46,7 +46,7 @@ var _ = Describe("CopyApplianceTemplate deployment", func() {
 		provider.Status.SetCondition(libcnd.Condition{Type: libcnd.Ready, Status: libcnd.True, Category: libcnd.Required})
 		deps = []client.Object{
 			provider,
-			&core.Secret{ObjectMeta: meta.ObjectMeta{Namespace: "test", Name: "creds"}},
+			&core.Secret{ObjectMeta: meta.ObjectMeta{Namespace: "test", Name: "creds"}, Data: map[string][]byte{"user": []byte("test"), "password": []byte("test")}},
 			&core.Secret{ObjectMeta: meta.ObjectMeta{Namespace: "test", Name: "ssh"}, Data: map[string][]byte{"public-key": []byte("test key")}},
 		}
 		tpl = &api.CopyApplianceTemplate{
@@ -164,6 +164,17 @@ var _ = Describe("CopyApplianceTemplate deployment", func() {
 		Entry("credentials secret", 1, providerSecretNotValid),
 		Entry("SSH public key secret", 2, sshSecretNotValid),
 	)
+
+	DescribeTable("blocks before later validation when vCenter credentials are incomplete", func(ctx SpecContext, key string) {
+		delete(deps[1].(*core.Secret).Data, key)
+		cl := builder.WithObjects(tpl).WithObjects(deps[:2]...).Build()
+
+		_, status := pass(ctx, cl)
+		Expect(status.Phase).To(Equal(api.CopyApplianceTemplatePhasePending))
+		Expect(status.HasCondition(providerSecretNotValid)).To(BeTrue())
+		Expect(status.HasCondition(sshSecretNotValid)).To(BeFalse())
+		Expect(status.BuildPod).To(BeNil())
+	}, Entry("no user", "user"), Entry("no password", "password"))
 
 	It("blocks deployment for an unsupported provider", func(ctx SpecContext) {
 		provider.Spec.Settings = nil

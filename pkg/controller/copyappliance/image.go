@@ -8,27 +8,19 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"strings"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
+
 	liberr "github.com/kubev2v/forklift/pkg/lib/error"
 	"github.com/kubev2v/forklift/pkg/settings"
 )
 
 // openShiftInternalRegistry is the in-cluster OpenShift image registry host:port.
 const openShiftInternalRegistry = "image-registry.openshift-image-registry.svc:5000"
-
-// isPullSpec reports whether image names a registry host. The setup pod reads
-// the image with no credential of its own and no cluster-local resolution, so a
-// reference without a registry would be defaulted to Docker Hub.
-func isPullSpec(image string) bool {
-	host, _, found := strings.Cut(image, "/")
-	return found && (host == "localhost" || strings.ContainsAny(host, ".:"))
-}
 
 // isOpenShiftInternalRegistry reports whether pullSpec's registry is exactly
 // openShiftInternalRegistry.

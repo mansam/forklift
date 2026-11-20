@@ -111,6 +111,14 @@ Set `installLegacyDrivers: true` for these systems, or leave unset for auto-dete
 
 ## Storage Features
 
+### vSphere Copy Appliances
+
+Create the `CopyApplianceTemplate` in the vSphere `Provider` namespace and
+reference that Provider in `spec.provider`. Plans look for the template in the
+source Provider namespace, and the verification appliance's setup pod mounts the
+Provider's private SSH Secret from that same namespace. Templates that reference
+a Provider in another namespace are blocked before build or verification starts.
+
 ### Storage Mapping
 
 All providers support storage class mapping from source to target:

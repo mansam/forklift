@@ -17,7 +17,10 @@ import (
 
 // withSyncSettings adds the template settings the sync writes. The placement
 // comes from the provider; these come from the ForkliftController.
-func withSyncSettings(t *testing.T) {
+func withSyncSettings(t interface {
+	Helper()
+	Cleanup(func())
+}) {
 	t.Helper()
 	previous := *Settings
 	t.Cleanup(func() { *Settings = previous })
@@ -42,7 +45,10 @@ func syncProvider() *api.Provider {
 	return provider
 }
 
-func templateScheme(t *testing.T) *runtime.Scheme {
+func templateScheme(t interface {
+	Helper()
+	Fatal(...any)
+}) *runtime.Scheme {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := core.AddToScheme(scheme); err != nil {

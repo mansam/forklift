@@ -2,6 +2,7 @@ package copyappliancetemplate
 
 import (
 	"context"
+	"time"
 
 	core "k8s.io/api/core/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
@@ -19,6 +20,7 @@ import (
 
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
 	"github.com/kubev2v/forklift/pkg/controller/base"
+	"github.com/kubev2v/forklift/pkg/copyappliancetemplate/version"
 	liberr "github.com/kubev2v/forklift/pkg/lib/error"
 	"github.com/kubev2v/forklift/pkg/lib/logging"
 	libref "github.com/kubev2v/forklift/pkg/lib/ref"
@@ -86,11 +88,6 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 		return
 	}
 
-	if !r.NeedsReconcile(cat) {
-		result.RequeueAfter, err = r.CleanupCheck(ctx, cat)
-		return
-	}
-
 	// A finalizer patch can fail schema validation on legacy templates with no folder.
 	if validFolderPath(cat.Spec.Folder) {
 		err = r.AddFinalizer(ctx, cat)
@@ -99,12 +96,32 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 		}
 	}
 	cat.Status.BeginStagingConditions()
-	r.PrepareDeployment(cat)
 	err = r.Validate(ctx, cat)
 	if err != nil {
 		return
 	}
-	if !cat.Status.HasBlockerCondition() {
+	blocked := cat.Status.HasBlockerCondition()
+	if !blocked && cat.Status.ObservedGeneration == cat.Generation {
+		phase := cat.Status.Phase
+		if phase == api.CopyApplianceTemplatePhaseFailed && cat.Status.FindCondition(api.CopyApplianceChecked) == nil {
+			result.RequeueAfter, err = r.probes(cat).CleanupCheck(ctx)
+			return
+		}
+		verdict := version.CurrentVerification(cat, cat.Status.Referenced.Provider, Settings.ContainerImage)
+		if (phase == api.CopyApplianceTemplatePhaseSucceeded && verdict == api.CopyApplianceCheckPassed) ||
+			(phase == api.CopyApplianceTemplatePhaseFailed && verdict == api.CopyApplianceCheckFailed) {
+			// Delete the probe only after its verdict is present in persisted status.
+			result.RequeueAfter, err = r.probes(cat).CleanupCheck(ctx)
+			if result.RequeueAfter == 0 {
+				// Provider and image changes do not enqueue the CAT.
+				result.RequeueAfter = base.LongReQ
+			}
+			return
+		}
+	}
+
+	r.PrepareDeployment(cat)
+	if !blocked {
 		err = r.Deploy(ctx, cat)
 		if err != nil {
 			return
@@ -118,25 +135,32 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 	if err != nil {
 		return
 	}
-	// Terminal cleanup runs only after the verdict has been persisted.
+	if blocked {
+		// Persist blockers even when appliance deletion needs another attempt.
+		_, err = r.probes(cat).CleanupCheck(ctx)
+	}
 	result.RequeueAfter = base.SlowReQ
 	return
 }
 
-// NeedsReconcile reports whether deployment or verification still needs to run.
-func (r *Reconciler) NeedsReconcile(cat *api.CopyApplianceTemplate) bool {
-	if cat.Status.ObservedGeneration < cat.Generation {
-		return true
+// Teardown waits for the check appliance before deleting the template and its build pods.
+func (r *Reconciler) Teardown(ctx context.Context, cat *api.CopyApplianceTemplate) (wait time.Duration, err error) {
+	wait, err = r.probes(cat).CleanupCheck(ctx)
+	if err != nil || wait > 0 {
+		return
 	}
-	switch cat.Status.Phase {
-	case api.CopyApplianceTemplatePhaseSucceeded:
-		verdict := checkVerdict(cat)
-		return verdict == nil || verdict.Reason != api.CopyApplianceCheckPassed
-	case api.CopyApplianceTemplatePhaseFailed:
-		return cat.Status.FindCondition(api.CopyApplianceChecked) != nil && checkVerdict(cat) == nil
-	default:
-		return true
+	d := Deleter{Client: r.Client, Template: cat}
+	err = d.VCenterTemplate(ctx)
+	if err != nil {
+		// A vCenter cleanup failure does not block Kubernetes cleanup.
+		r.Log.Error(err, "Could not delete vCenter template.", "template", cat.Spec.TemplateName)
 	}
+	err = d.BuildPods(ctx)
+	if err != nil {
+		return
+	}
+	err = r.RemoveFinalizer(ctx, cat)
+	return
 }
 
 // AddFinalizer registers the controller's cleanup responsibility.

@@ -32,6 +32,7 @@ import (
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
 	"github.com/kubev2v/forklift/pkg/controller/base"
 	model "github.com/kubev2v/forklift/pkg/controller/provider/model/vsphere"
+	"github.com/kubev2v/forklift/pkg/controller/validation"
 	"github.com/kubev2v/forklift/pkg/copyappliancetemplate/version"
 	templatevsphere "github.com/kubev2v/forklift/pkg/copyappliancetemplate/vsphere"
 	libcnd "github.com/kubev2v/forklift/pkg/lib/condition"
@@ -42,14 +43,14 @@ var _ = Describe("CopyApplianceTemplate verification", func() {
 	var provider *api.Provider
 	var builder *fake.ClientBuilder
 	var credentials *core.Secret
-	var inventory map[string]any
+	var inventoryByKey map[string]any
 	var serving bool
 
 	BeforeEach(func() {
 		previous := *Settings
 		DeferCleanup(func() { *Settings = previous })
 		serving = false
-		inventory = map[string]any{
+		inventoryByKey = map[string]any{
 			"vm-900":    map[string]any{"id": "vm-900", "parent": map[string]string{"kind": "Folder", "id": "group-1"}, "host": "host-1"},
 			"group-1":   map[string]string{"id": "group-1", "datacenter": "dc-1"},
 			"dc-1":      map[string]string{"id": "dc-1", "path": "/DC0"},
@@ -81,7 +82,10 @@ var _ = Describe("CopyApplianceTemplate verification", func() {
 		scheme := runtime.NewScheme()
 		Expect(api.SchemeBuilder.AddToScheme(scheme)).To(Succeed())
 		Expect(core.AddToScheme(scheme)).To(Succeed())
-		credentials = &core.Secret{ObjectMeta: meta.ObjectMeta{Namespace: "test", Name: "creds"}}
+		credentials = &core.Secret{
+			ObjectMeta: meta.ObjectMeta{Namespace: "test", Name: "creds"},
+			Data:       map[string][]byte{"user": []byte("test"), "password": []byte("test")},
+		}
 		builder = fake.NewClientBuilder().WithScheme(scheme).
 			WithStatusSubresource(cat, provider, &api.CopyAppliance{}).
 			WithObjects(provider, credentials,
@@ -91,7 +95,7 @@ var _ = Describe("CopyApplianceTemplate verification", func() {
 
 	advance := func(ctx SpecContext, cl client.Client) reconcile.Result {
 		if !serving {
-			serveCheckInventory(inventory)
+			serveCheckInventory(inventoryByKey)
 			serving = true
 		}
 		r := Reconciler{Reconciler: base.Reconciler{Client: cl, EventRecorder: record.NewFakeRecorder(20)}}
@@ -155,7 +159,7 @@ var _ = Describe("CopyApplianceTemplate verification", func() {
 	})
 
 	DescribeTable("verifies the vSphere template after deployment", func(ctx SpecContext, reuse bool) {
-		moref := simulateCheckArtifact(ctx, cat, provider, credentials, inventory)
+		moref := simulateCheckArtifact(ctx, cat, provider, credentials, inventoryByKey)
 		cat.Status = api.CopyApplianceTemplateStatus{ObservedGeneration: cat.Generation}
 		var pod *core.Pod
 		if !reuse {
@@ -213,6 +217,45 @@ var _ = Describe("CopyApplianceTemplate verification", func() {
 		Entry("verification timeout", api.PhaseWaitForNetwork, false, true, api.CopyApplianceTemplatePhaseFailed, "within 30m0s"),
 	)
 
+	DescribeTable("reverifies a settled template in place when probe inputs change",
+		func(ctx SpecContext, phase string, ready bool, change func(*api.Provider)) {
+			cl := builder.WithObjects(cat).Build()
+			probe := start(ctx, cl)
+			outcome(ctx, cl, probe, phase, ready)
+			advance(ctx, cl)
+			Expect(cat.Status.HasCondition(api.CopyApplianceChecked)).To(BeTrue())
+			advance(ctx, cl)
+			Expect(probes(ctx, cl)).To(BeEmpty())
+			Expect(advance(ctx, cl).RequeueAfter).To(Equal(base.LongReQ))
+
+			artifact := cat.Status.Template
+			spec := cat.Spec.DeepCopy()
+			Expect(cl.Get(ctx, client.ObjectKeyFromObject(provider), provider)).To(Succeed())
+			change(provider)
+			updatedStatus := provider.Status.DeepCopy()
+			Expect(cl.Update(ctx, provider)).To(Succeed())
+			provider.Status = *updatedStatus
+			Expect(cl.Status().Update(ctx, provider)).To(Succeed())
+			probe = start(ctx, cl)
+			Expect(cat.Status.HasCondition(api.CopyApplianceChecked)).To(BeFalse())
+			Expect(cat.Status.Template).To(Equal(artifact))
+			Expect(cat.Spec).To(Equal(*spec))
+			Expect(cat.Status.BuildPod).To(BeNil())
+			outcome(ctx, cl, probe, api.PhaseReleased, true)
+			advance(ctx, cl)
+			Expect(cat.Status.IsReady()).To(BeTrue())
+		},
+		Entry("the succeeded template's clone pool changes", api.PhaseReleased, true, func(p *api.Provider) {
+			p.Spec.Settings[api.CopyApplianceResourcePool] = "/DC0/host/cluster/Resources/Appliances"
+		}),
+		Entry("the failed check's private Secret reference changes", api.PhaseDeployFailed, false, func(p *api.Provider) {
+			p.Status.CopyApplianceSSHPrivateSecret = "other-private"
+		}),
+		Entry("the configured appliance image changes", api.PhaseReleased, true, func(_ *api.Provider) {
+			Settings.ContainerImage = "quay.io/example/appliance:v2"
+		}),
+	)
+
 	DescribeTable("keeps the probe until the CAT verdict is persisted and retries cleanup",
 		func(ctx SpecContext, phase string, ready bool, want api.CopyApplianceTemplatePhase) {
 			statusUnavailable, deleteUnavailable := false, true
@@ -245,7 +288,7 @@ var _ = Describe("CopyApplianceTemplate verification", func() {
 			deleteUnavailable = false
 			advance(ctx, cl)
 			Expect(probes(ctx, cl)).To(BeEmpty())
-			Expect(advance(ctx, cl).RequeueAfter).To(BeZero())
+			Expect(advance(ctx, cl).RequeueAfter).To(Equal(base.LongReQ))
 			Expect(cat.Status.Phase).To(Equal(want))
 			Expect(probes(ctx, cl)).To(BeEmpty())
 		},
@@ -273,6 +316,52 @@ var _ = Describe("CopyApplianceTemplate verification", func() {
 		Entry("previous template configuration", func() { cat.Status.Template.ConfigHash = "different-config" }),
 	)
 
+	It("publishes validation blockers and retries removal of a probe without resolving its provider", func(ctx SpecContext) {
+		deleteUnavailable := false
+		cl := builder.WithObjects(cat).WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if _, ok := obj.(*api.CopyAppliance); ok && deleteUnavailable {
+					return errors.New("check deletion unavailable")
+				}
+				return cl.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+		probe := start(ctx, cl)
+		outcome(ctx, cl, probe, api.PhaseReleased, true)
+		cat.Generation++
+		cat.Spec.Provider.Name = "missing"
+		Expect(cl.Update(ctx, cat)).To(Succeed())
+		deleteUnavailable = true
+		Expect(advance(ctx, cl).RequeueAfter).To(Equal(base.SlowReQ))
+		Expect(cat.Status.Phase).To(Equal(api.CopyApplianceTemplatePhasePending))
+		Expect(cat.Status.HasCondition(validation.ProviderNotValid)).To(BeTrue())
+		Expect(cat.Status.HasCondition(api.CopyApplianceChecked)).To(BeFalse())
+		Expect(probes(ctx, cl)).To(HaveLen(1))
+
+		deleteUnavailable = false
+		advance(ctx, cl)
+		Expect(probes(ctx, cl)).To(BeEmpty())
+		Expect(cat.Status.HasCondition(validation.ProviderNotValid)).To(BeTrue())
+		Expect(cat.Status.IsReady()).To(BeFalse())
+	})
+
+	It("observes and cleans up a check by its labels and owner, regardless of its name", func(ctx SpecContext) {
+		cl := builder.WithObjects(cat).Build()
+		probe := start(ctx, cl)
+		Expect(cl.Delete(ctx, probe)).To(Succeed())
+		probe.Name = "forklift-copy-check-existing"
+		probe.UID = "probe-uid"
+		probe.ResourceVersion = ""
+		Expect(cl.Create(ctx, probe)).To(Succeed())
+		outcome(ctx, cl, probe, api.PhaseReleased, true)
+
+		advance(ctx, cl)
+		Expect(cat.Status.IsReady()).To(BeTrue())
+		Expect(probes(ctx, cl)).To(HaveLen(1))
+		advance(ctx, cl)
+		Expect(probes(ctx, cl)).To(BeEmpty())
+	})
+
 	It("waits for its probe to finalize before deleting the build artifacts", func(ctx SpecContext) {
 		pod := &core.Pod{ObjectMeta: meta.ObjectMeta{
 			Name: "build", Namespace: cat.Namespace, Labels: map[string]string{api.LabelCopyApplianceTemplate: cat.Name},
@@ -297,18 +386,24 @@ var _ = Describe("CopyApplianceTemplate verification", func() {
 		Expect(k8serr.IsNotFound(cl.Get(ctx, client.ObjectKeyFromObject(pod), pod))).To(BeTrue())
 	})
 
-	It("fails cross-namespace verification without creating a probe or copying a secret", func(ctx SpecContext) {
+	DescribeTable("blocks cross-namespace templates before creating any deployment artifacts", func(ctx SpecContext, stage api.CopyApplianceTemplateStage) {
 		cat.Namespace = "other"
+		cat.Status.Stage = stage
 		cl := builder.WithObjects(cat).Build()
 		advance(ctx, cl)
-		Expect(cat.Status.Phase).To(Equal(api.CopyApplianceTemplatePhaseFailed))
-		Expect(cat.Status.Message).To(ContainSubstring("same namespace"))
+		Expect(cat.Status.Phase).To(Equal(api.CopyApplianceTemplatePhasePending))
+		condition := cat.Status.FindCondition(validation.ProviderNotValid)
+		Expect(condition).NotTo(BeNil())
+		Expect(condition.Message).To(ContainSubstring("same namespace"))
 		Expect(cat.Status.IsReady()).To(BeFalse())
 		Expect(probes(ctx, cl)).To(BeEmpty())
+		pods := &core.PodList{}
+		Expect(cl.List(ctx, pods, client.InNamespace(cat.Namespace))).To(Succeed())
+		Expect(pods.Items).To(BeEmpty())
 		secrets := &core.SecretList{}
 		Expect(cl.List(ctx, secrets, client.InNamespace(cat.Namespace))).To(Succeed())
 		Expect(secrets.Items).To(BeEmpty())
-	})
+	}, Entry("before build", api.StageBuildAndUpload), Entry("before verification", api.StageTemplateFinished))
 
 	It("does not adopt a probe from another owner even if it has the expected name and result", func(ctx SpecContext) {
 		cl := builder.WithObjects(cat).Build()
@@ -325,9 +420,9 @@ var _ = Describe("CopyApplianceTemplate verification", func() {
 	})
 })
 
-func serveCheckInventory(resources map[string]any) {
+func serveCheckInventory(resourcesByKey map[string]any) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		resource, found := resources[path.Base(req.URL.Path)]
+		resource, found := resourcesByKey[path.Base(req.URL.Path)]
 		if !found {
 			http.NotFound(w, req)
 			return
@@ -362,7 +457,7 @@ users:
 	GinkgoT().Setenv("KUBECONFIG", config)
 }
 
-func simulateCheckArtifact(ctx SpecContext, cat *api.CopyApplianceTemplate, provider *api.Provider, credentials *core.Secret, inventory map[string]any) string {
+func simulateCheckArtifact(ctx SpecContext, cat *api.CopyApplianceTemplate, provider *api.Provider, credentials *core.Secret, inventoryByKey map[string]any) string {
 	m := simulator.VPX()
 	Expect(m.Create()).To(Succeed())
 	DeferCleanup(m.Remove)
@@ -408,14 +503,14 @@ func simulateCheckArtifact(ctx SpecContext, cat *api.CopyApplianceTemplate, prov
 	moref := vm.Reference().Value
 	dsID, netID, folderID := ds.Reference().Value, n.Reference().Value, folders.VmFolder.Reference().Value
 	hostID := host.Reference().Value
-	inventory[moref] = map[string]any{"id": moref, "parent": map[string]string{"kind": "Folder", "id": folderID}, "host": hostID}
-	inventory[folderID] = map[string]string{"id": folderID, "path": cat.Spec.Folder, "datacenter": "dc-1"}
-	inventory[hostID] = map[string]string{"id": hostID, "cluster": "cluster-1"}
-	inventory["datacenters"] = []map[string]any{{"id": "dc-1", "vms": map[string]string{"id": folderID}}}
-	inventory["datastores"] = []map[string]any{{"id": dsID, "path": cat.Spec.Datastore, "accessible": true}}
-	inventory["networks"] = []map[string]any{{"id": netID, "path": cat.Spec.Network, "variant": model.NetStandard}}
-	inventory["hosts"] = []map[string]any{{"id": hostID, "cluster": "cluster-1",
+	inventoryByKey[moref] = map[string]any{"id": moref, "parent": map[string]string{"kind": "Folder", "id": folderID}, "host": hostID}
+	inventoryByKey[folderID] = map[string]string{"id": folderID, "path": cat.Spec.Folder, "datacenter": "dc-1"}
+	inventoryByKey[hostID] = map[string]string{"id": hostID, "cluster": "cluster-1"}
+	inventoryByKey["datacenters"] = []map[string]any{{"id": "dc-1", "vms": map[string]string{"id": folderID}}}
+	inventoryByKey["datastores"] = []map[string]any{{"id": dsID, "path": cat.Spec.Datastore, "accessible": true}}
+	inventoryByKey["networks"] = []map[string]any{{"id": netID, "path": cat.Spec.Network, "variant": model.NetStandard}}
+	inventoryByKey["hosts"] = []map[string]any{{"id": hostID, "cluster": "cluster-1",
 		"datastores": []map[string]string{{"id": dsID}}, "networks": []map[string]string{{"id": netID}}}}
-	inventory["resourcepools"] = []map[string]any{{"id": "pool-1", "parent": map[string]string{"id": "cluster-1", "kind": model.ClusterKind}}}
+	inventoryByKey["resourcepools"] = []map[string]any{{"id": "pool-1", "parent": map[string]string{"id": "cluster-1", "kind": model.ClusterKind}}}
 	return moref
 }

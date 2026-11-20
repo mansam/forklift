@@ -290,17 +290,17 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 		if Settings.Features.CopyAppliance {
 			err = r.ensureCopyApplianceTemplateSSHKeys(provider)
 			if err != nil {
-				r.Log.Error(err, "failed to ensure copyApplianceTemplate SSH keys for vSphere provider")
+				r.Log.Error(err, "Failed to ensure copy appliance template SSH keys for vSphere provider.")
 				return
 			}
-			syncErr := newCopyApplianceTemplateSync(r.Client, provider).Run(ctx)
-			if syncErr != nil {
-				r.Log.Error(syncErr, "failed to reconcile copy appliance template for vSphere provider")
+			err = newCopyApplianceTemplateSync(r.Client, provider).Run(ctx)
+			if err != nil {
+				r.Log.Error(err, "Failed to reconcile copy appliance template for vSphere provider.")
 			}
 		}
-		legacyErr := r.DeleteLegacyChecks(ctx, provider)
-		if legacyErr != nil {
-			r.Log.Error(legacyErr, "failed to remove legacy copy appliance checks")
+		err = r.DeleteLegacyChecks(ctx, provider)
+		if err != nil {
+			r.Log.Error(err, "Failed to remove legacy copy appliance checks.")
 		}
 	}
 

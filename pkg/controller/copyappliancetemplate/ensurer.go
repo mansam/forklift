@@ -45,7 +45,7 @@ func (r *Ensurer) CredentialsSecret(ctx context.Context, desired *core.Secret) (
 }
 
 // Pod returns an existing build pod or creates one with the provider's public key.
-func (r *Ensurer) Pod(ctx context.Context, provider *api.Provider, publicKey string) (pod *core.Pod, err error) {
+func (r *Ensurer) Pod(ctx context.Context, publicSecretName string) (pod *core.Pod, err error) {
 	cat := r.Template
 	list := &core.PodList{}
 	err = r.List(ctx, list, &client.ListOptions{
@@ -78,19 +78,12 @@ func (r *Ensurer) Pod(ctx context.Context, provider *api.Provider, publicKey str
 		}
 	}
 
-	ssh := provider.Status.CopyApplianceSSHPublicSecret
-	if cat.Namespace != provider.Namespace {
-		err = r.ensureSSHPublicSecret(ctx, ssh, publicKey)
-		if err != nil {
-			return
-		}
-	}
 	annotations, err := r.transferNetworkAnnotations(ctx)
 	if err != nil {
 		return
 	}
 	b := Builder{Template: cat}
-	pod = b.Pod(ssh, annotations)
+	pod = b.Pod(publicSecretName, annotations)
 	err = controllerutil.SetControllerReference(cat, pod, r.Scheme())
 	if err != nil {
 		return nil, liberr.Wrap(err)
@@ -120,32 +113,4 @@ func (r *Ensurer) transferNetworkAnnotations(ctx context.Context) (annotations m
 	annotations = map[string]string{}
 	err = base.ApplyTransferNetworkAnnotations(nad, annotations)
 	return
-}
-
-// ensureSSHPublicSecret copies the public key into the build namespace because pods can only mount secrets in their namespace.
-func (r *Ensurer) ensureSSHPublicSecret(ctx context.Context, name, key string) (err error) {
-	cat := r.Template
-	secret := &core.Secret{}
-	err = r.Get(ctx, client.ObjectKey{Namespace: cat.Namespace, Name: name}, secret)
-	if k8serr.IsNotFound(err) {
-		secret = &core.Secret{
-			ObjectMeta: meta.ObjectMeta{Name: name, Namespace: cat.Namespace},
-			Type:       core.SecretTypeOpaque,
-			Data:       map[string][]byte{"public-key": []byte(key)},
-		}
-		err = controllerutil.SetControllerReference(cat, secret, r.Scheme())
-		if err != nil {
-			return liberr.Wrap(err)
-		}
-		return liberr.Wrap(r.Create(ctx, secret))
-	}
-	if err != nil {
-		return liberr.Wrap(err)
-	}
-	secret.Data = map[string][]byte{"public-key": []byte(key)}
-	err = controllerutil.SetControllerReference(cat, secret, r.Scheme())
-	if err != nil {
-		return liberr.Wrap(err)
-	}
-	return liberr.Wrap(r.Update(ctx, secret))
 }

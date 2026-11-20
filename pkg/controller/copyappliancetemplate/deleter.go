@@ -3,7 +3,6 @@ package copyappliancetemplate
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/vmware/govmomi/find"
 	core "k8s.io/api/core/v1"
@@ -20,25 +19,6 @@ import (
 type Deleter struct {
 	client.Client
 	Template *api.CopyApplianceTemplate
-}
-
-// Teardown waits for the check appliance before deleting the template and its build pods.
-func (r *Reconciler) Teardown(ctx context.Context, cat *api.CopyApplianceTemplate) (time.Duration, error) {
-	wait, err := r.CleanupCheck(ctx, cat)
-	if err != nil || wait > 0 {
-		return wait, err
-	}
-	d := Deleter{Client: r.Client, Template: cat}
-	err = d.VCenterTemplate(ctx)
-	if err != nil {
-		// A vCenter cleanup failure does not block deletion of the Kubernetes resources.
-		r.Log.Error(err, "Could not delete vCenter template.", "template", cat.Spec.TemplateName)
-	}
-	err = d.BuildPods(ctx)
-	if err != nil {
-		return 0, err
-	}
-	return 0, r.RemoveFinalizer(ctx, cat)
 }
 
 // VCenterTemplate deletes the vCenter template if it is present.

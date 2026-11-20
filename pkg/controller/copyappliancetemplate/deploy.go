@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/vmware/govmomi/find"
 	core "k8s.io/api/core/v1"
@@ -30,18 +31,15 @@ func (r *Reconciler) PrepareDeployment(cat *api.CopyApplianceTemplate) {
 }
 
 // Deploy reconciles one deployment stage using dependencies resolved by Validate.
-func (r *Reconciler) Deploy(ctx context.Context, cat *api.CopyApplianceTemplate) error {
+func (r *Reconciler) Deploy(ctx context.Context, cat *api.CopyApplianceTemplate) (err error) {
 	cat.Status.Phase = api.CopyApplianceTemplatePhaseRunning
 	cat.Status.CompletionTime = nil
-	if cat.Namespace != cat.Status.Referenced.Provider.Namespace {
-		r.fail(cat, liberr.New("Verification requires the copy appliance template and provider to be in the same namespace because the appliance mounts the provider's private secret."))
-		return nil
-	}
 
 	switch cat.Status.Stage {
 	case "", api.StageEnsurePrerequisites, api.StageEnsureTemplate:
 		cat.Status.Stage = api.StageEnsureTemplate
-		wait, err := r.CleanupCheck(ctx, cat)
+		var wait time.Duration
+		wait, err = r.probes(cat).CleanupCheck(ctx)
 		if err != nil {
 			return err
 		}
@@ -53,14 +51,16 @@ func (r *Reconciler) Deploy(ctx context.Context, cat *api.CopyApplianceTemplate)
 		cat.Status.Template.ConfigHash = version.ConfigHash(cat.Spec)
 		cat.Status.Template.BaseContainerImage = cat.Spec.BaseDisk.ContainerImage
 		cat.Status.Message = "Ensuring template prerequisites and reuse."
-		vc, err := connectProvider(ctx, cat.Status.Referenced.Provider, cat.Status.Referenced.Credentials)
+		var vc *templatevsphere.Client
+		vc, err = connectProvider(ctx, cat.Status.Referenced.Provider, cat.Status.Referenced.Credentials)
 		if err != nil {
-			return err
+			return
 		}
 		defer func() { _ = vc.Close(ctx) }()
-		placement, err := r.ValidatePlacement(ctx, cat, vc)
+		var placement templatevsphere.Placement
+		placement, err = r.ValidatePlacement(ctx, cat, vc)
 		if err != nil {
-			return err
+			return
 		}
 		if cat.Status.HasBlockerCondition() {
 			return nil
@@ -68,18 +68,22 @@ func (r *Reconciler) Deploy(ctx context.Context, cat *api.CopyApplianceTemplate)
 		err = r.EnsureTemplate(ctx, cat, vc, placement)
 		if err != nil {
 			r.fail(cat, err)
+			err = nil
 		}
 	case api.StageBuildAndUpload:
-		err := r.BuildAndUpload(ctx, cat)
+		err = r.BuildAndUpload(ctx, cat)
 		if err != nil {
 			r.fail(cat, err)
+			err = nil
 		}
 	case api.StageVerifyAppliance:
-		passed, err := r.Verify(ctx, cat)
+		var passed bool
+		passed, err = r.Verify(ctx, cat)
 		if err != nil {
 			r.Log.Error(err, "Could not reconcile the check appliance.")
 			cat.Status.Message = fmt.Sprintf("Could not reconcile the check appliance: %s", err)
-			return nil
+			err = nil
+			return
 		}
 		if !passed {
 			return nil
@@ -98,7 +102,7 @@ func (r *Reconciler) Deploy(ctx context.Context, cat *api.CopyApplianceTemplate)
 	default:
 		r.fail(cat, liberr.New("Unknown copy appliance template stage.", "stage", cat.Status.Stage))
 	}
-	return nil
+	return
 }
 
 // ResolvePhaseConditions marks a deployment pending when validation blocks it.
@@ -197,7 +201,7 @@ func (r *Reconciler) reconfigureTemplate(ctx context.Context, cat *api.CopyAppli
 // BuildAndUpload ensures the build pod and records the uploaded template when the pod succeeds.
 func (r *Reconciler) BuildAndUpload(ctx context.Context, cat *api.CopyApplianceTemplate) (err error) {
 	e := Ensurer{Client: r.Client, Template: cat}
-	pod, err := e.Pod(ctx, cat.Status.Referenced.Provider, cat.Status.Referenced.SSHPublicKey)
+	pod, err := e.Pod(ctx, cat.Status.Referenced.Provider.Status.CopyApplianceSSHPublicSecret)
 	if err != nil {
 		return
 	}

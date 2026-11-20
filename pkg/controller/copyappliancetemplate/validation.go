@@ -48,7 +48,11 @@ func (r *Reconciler) Validate(ctx context.Context, cat *api.CopyApplianceTemplat
 	if err != nil {
 		return
 	}
-	return r.validateSSHSecret(ctx, cat)
+	if cat.Status.HasBlockerCondition() {
+		return
+	}
+	err = r.validateSSHSecret(ctx, cat)
+	return
 }
 
 func (r *Reconciler) validateRequiredFields(cat *api.CopyApplianceTemplate) {
@@ -110,6 +114,16 @@ func validFolderPath(folder string) bool {
 
 func (r *Reconciler) validateProvider(ctx context.Context, cat *api.CopyApplianceTemplate) (err error) {
 	ref := cat.Spec.Provider
+	if ref.Namespace != cat.Namespace {
+		cat.Status.SetCondition(libcnd.Condition{
+			Type:     validation.ProviderNotValid,
+			Status:   libcnd.True,
+			Category: libcnd.Critical,
+			Reason:   "NamespaceMismatch",
+			Message:  "The copy appliance template and provider must be in the same namespace to mount the provider's private SSH secret for verification.",
+		})
+		return
+	}
 	provider := &api.Provider{}
 	err = r.Get(ctx, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}, provider)
 	if k8serr.IsNotFound(err) {
@@ -137,7 +151,7 @@ func (r *Reconciler) validateProvider(ctx context.Context, cat *api.CopyApplianc
 		return
 	}
 
-	if !provider.Status.HasCondition(libcnd.Ready) {
+	if !provider.DeletionTimestamp.IsZero() || !provider.Status.IsReady() {
 		cat.Status.SetCondition(libcnd.Condition{
 			Type:     validation.ProviderNotReady,
 			Status:   libcnd.True,
@@ -177,6 +191,16 @@ func (r *Reconciler) validateCredentials(ctx context.Context, cat *api.CopyAppli
 	}
 	if err != nil {
 		return liberr.Wrap(err)
+	}
+	if len(secret.Data["user"]) == 0 || len(secret.Data["password"]) == 0 {
+		cat.Status.SetCondition(libcnd.Condition{
+			Type:     providerSecretNotValid,
+			Status:   libcnd.True,
+			Category: libcnd.Critical,
+			Reason:   "DataError",
+			Message:  "The vCenter credentials secret must contain non-empty user and password entries.",
+		})
+		return
 	}
 	cat.Status.Referenced.Credentials = secret
 	return

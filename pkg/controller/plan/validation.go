@@ -25,6 +25,7 @@ import (
 	"github.com/kubev2v/forklift/pkg/controller/provider/web"
 	"github.com/kubev2v/forklift/pkg/controller/provider/web/vsphere"
 	"github.com/kubev2v/forklift/pkg/controller/validation"
+	"github.com/kubev2v/forklift/pkg/copyappliancetemplate/version"
 	libaap "github.com/kubev2v/forklift/pkg/lib/aap"
 	ocp "github.com/kubev2v/forklift/pkg/lib/client/openshift"
 	libcnd "github.com/kubev2v/forklift/pkg/lib/condition"
@@ -574,24 +575,31 @@ func planUsesCopyAppliance(plan *api.Plan) bool {
 	return settings.Settings.EnabledForPlan(plan)
 }
 
-func (r *Reconciler) validateCopyAppliance(ctx *plancontext.Context) error {
+func (r *Reconciler) validateCopyAppliance(ctx *plancontext.Context) (err error) {
 	plan := ctx.Plan
 	if !planUsesCopyAppliance(plan) {
-		return nil
+		return
 	}
 
-	if settings.Settings.ContainerImage == "" {
+	image := settings.Settings.ContainerImage
+	if !version.ValidApplianceImage(image) {
+		reason := NotValid
+		message := "Copy appliance container image must be a fully qualified pull spec."
+		if image == "" {
+			reason = NotSet
+			message = "Copy appliance container image is not configured on the ForkliftController."
+		}
 		plan.Status.SetCondition(libcnd.Condition{
 			Type:     CopyApplianceNotReady,
 			Status:   True,
 			Category: api.CategoryCritical,
-			Reason:   NotSet,
-			Message:  "Copy appliance container image is not configured on the ForkliftController.",
+			Reason:   reason,
+			Message:  message,
 		})
 	}
 	provider := plan.Provider.Source
 	if provider == nil {
-		return nil
+		return
 	}
 	cat, err := copyApplianceTemplateForProvider(r.Client, provider)
 	if err != nil {
@@ -603,26 +611,22 @@ func (r *Reconciler) validateCopyAppliance(ctx *plancontext.Context) error {
 				Reason:   NotFound,
 				Message:  fmt.Sprintf("No copy appliance template was found for provider %q.", provider.Name),
 			})
-			return nil
+			err = nil
 		}
-		return err
+		return
 	}
-	status := &cat.Status
-	// Older templates reported Ready after upload without verifying a deployment.
-	verdict := status.FindCondition(api.CopyApplianceChecked)
-	verified := verdict != nil && verdict.Status == True && verdict.Reason == api.CopyApplianceCheckPassed
-	if !status.IsReady() || status.Phase != api.CopyApplianceTemplatePhaseSucceeded ||
-		status.ObservedGeneration != cat.Generation || status.Template.Moref == "" || !verified {
+	if !cat.Status.IsReady() || cat.Status.Phase != api.CopyApplianceTemplatePhaseSucceeded ||
+		version.CurrentVerification(cat, provider, image) != api.CopyApplianceCheckPassed {
 		plan.Status.SetCondition(libcnd.Condition{
 			Type:     CopyApplianceTemplateNotReady,
 			Status:   True,
 			Category: api.CategoryCritical,
 			Reason:   NotValid,
-			Message:  fmt.Sprintf("Copy appliance template %q must be ready and verified for its current generation and have a vSphere managed object reference (phase=%s).", cat.Name, status.Phase),
+			Message:  fmt.Sprintf("Copy appliance template %q must be ready and verified for the current template, provider, and appliance image (phase=%s).", cat.Name, cat.Status.Phase),
 		})
 	}
 
-	return nil
+	return
 }
 
 func (r *Reconciler) validateWarmMigration(ctx *plancontext.Context) (err error) {

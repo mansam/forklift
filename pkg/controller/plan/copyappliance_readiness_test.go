@@ -24,6 +24,7 @@ import (
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
 	"github.com/kubev2v/forklift/pkg/controller/base"
 	"github.com/kubev2v/forklift/pkg/controller/validation"
+	"github.com/kubev2v/forklift/pkg/copyappliancetemplate/version"
 	libcnd "github.com/kubev2v/forklift/pkg/lib/condition"
 	"github.com/kubev2v/forklift/pkg/settings"
 )
@@ -49,10 +50,11 @@ var _ = Describe("Plan copy appliance readiness", func() {
 				"user": []byte("test"), "password": []byte("test"), "insecureSkipVerify": []byte("true"),
 			},
 		}
-		src = &api.Provider{ObjectMeta: meta.ObjectMeta{Namespace: ns, Name: "vcenter"}}
+		src = &api.Provider{ObjectMeta: meta.ObjectMeta{Namespace: ns, Name: "vcenter", UID: "provider-uid", Generation: 2}}
 		src.Spec.Type = ptr.To(api.VSphere)
 		src.Spec.Secret = core.ObjectReference{Namespace: ns, Name: secret.Name}
 		src.Spec.URL = startPlanProviderAPIs(ns)
+		src.Status.CopyApplianceSSHPrivateSecret = "private"
 		src.Status.SetCondition(ready)
 		dst := &api.Provider{ObjectMeta: meta.ObjectMeta{Namespace: ns, Name: "host"}}
 		dst.Spec.Type = ptr.To(api.OpenShift)
@@ -67,13 +69,15 @@ var _ = Describe("Plan copy appliance readiness", func() {
 		p.Spec.Provider.Destination = core.ObjectReference{Namespace: ns, Name: dst.Name}
 		p.Spec.Map.Network = core.ObjectReference{Namespace: ns, Name: net.Name}
 		p.Spec.Map.Storage = core.ObjectReference{Namespace: ns, Name: storage.Name}
-		cat = &api.CopyApplianceTemplate{ObjectMeta: meta.ObjectMeta{Namespace: ns, Name: src.CopyApplianceTemplateName(), Generation: 2}}
+		cat = &api.CopyApplianceTemplate{ObjectMeta: meta.ObjectMeta{Namespace: ns, Name: src.CopyApplianceTemplateName(), UID: "cat-uid", Generation: 2}}
+		cat.Spec.Provider = core.ObjectReference{Namespace: ns, Name: src.Name}
 		cat.Status.ObservedGeneration = cat.Generation
 		cat.Status.Phase = api.CopyApplianceTemplatePhaseSucceeded
 		cat.Status.Template.Moref = "vm-100"
 		cat.Status.SetCondition(ready, libcnd.Condition{
 			Type: api.CopyApplianceChecked, Status: libcnd.True, Category: libcnd.Advisory,
 			Reason: api.CopyApplianceCheckPassed, Durable: true,
+			Items: []string{version.VerificationDigest(cat, src, settings.Settings.ContainerImage)},
 		})
 		objects = []client.Object{p, src, dst, net, storage, secret}
 	})
@@ -111,12 +115,40 @@ var _ = Describe("Plan copy appliance readiness", func() {
 		Entry("the managed object reference is missing", func(c *api.CopyApplianceTemplate) {
 			c.Status.Template.Moref = ""
 		}),
+		Entry("the CAT is being deleted", func(c *api.CopyApplianceTemplate) {
+			now := meta.Now()
+			c.DeletionTimestamp = &now
+			c.Finalizers = []string{api.CopyApplianceTemplateFinalizer}
+		}),
+		Entry("the CAT references a different provider", func(c *api.CopyApplianceTemplate) {
+			c.Spec.Provider.Name = "other-provider"
+		}),
+		Entry("the verified artifact changed", func(c *api.CopyApplianceTemplate) {
+			c.Status.Template.Moref = "vm-101"
+		}),
 		Entry("the verification verdict reports failure", func(c *api.CopyApplianceTemplate) {
 			c.Status.SetCondition(libcnd.Condition{
 				Type: api.CopyApplianceChecked, Status: libcnd.True, Category: libcnd.Advisory,
 				Reason: api.CopyApplianceCheckFailed, Durable: true,
 			})
 		}),
+	)
+
+	DescribeTable("blocks on stale or unusable probe inputs without waiting for CAT reconciliation", func(ctx SpecContext, change func(*api.Provider)) {
+		change(src)
+		r := planReadinessReconciler(p, append(objects, cat))
+		reconcilePlanReadiness(ctx, r, p)
+		Expect(p.Status.IsReady()).To(BeFalse())
+		Expect(p.Status.HasCondition(CopyApplianceTemplateNotReady)).To(BeTrue())
+	},
+		Entry("a replacement Provider with the same name", func(p *api.Provider) { p.UID = "replacement-uid" }),
+		Entry("a new Provider generation", func(p *api.Provider) { p.Generation++ }),
+		Entry("a new resource pool", func(p *api.Provider) {
+			p.Spec.Settings = map[string]string{api.CopyApplianceResourcePool: "/DC0/host/cluster/Resources/Appliances"}
+		}),
+		Entry("a different private Secret reference", func(p *api.Provider) { p.Status.CopyApplianceSSHPrivateSecret = "other-private" }),
+		Entry("a different appliance image", func(_ *api.Provider) { settings.Settings.ContainerImage = "registry.example.com/copy-appliance:v2" }),
+		Entry("an invalid appliance image", func(_ *api.Provider) { settings.Settings.ContainerImage = "copy-appliance:v2" }),
 	)
 
 	It("reports a missing template as a dependency blocker", func(ctx SpecContext) {

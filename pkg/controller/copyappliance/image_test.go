@@ -17,6 +17,8 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
+
+	"github.com/kubev2v/forklift/pkg/copyappliancetemplate/version"
 )
 
 // testRegistry serves a registry out of memory and returns the host to address
@@ -99,7 +101,7 @@ func TestResolveImage(t *testing.T) {
 // The setup pod reads the image with no credential and no cluster-local
 // resolution, so a reference the registry cannot be read off of would be
 // defaulted to Docker Hub and fail as a pull of someone else's image.
-func TestIsPullSpec(t *testing.T) {
+func TestValidApplianceImage(t *testing.T) {
 	tests := []struct {
 		image string
 		want  bool
@@ -109,12 +111,13 @@ func TestIsPullSpec(t *testing.T) {
 		{"localhost/kubev2v/nbd-container:latest", true},
 		{"nbd-container:latest", false},
 		{"kubev2v/nbd-container:latest", false},
+		{"quay.io/kubev2v/bad image:latest", false},
 		{"", false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.image, func(t *testing.T) {
-			if got := isPullSpec(tc.image); got != tc.want {
-				t.Errorf("isPullSpec(%q) = %v, want %v", tc.image, got, tc.want)
+			if got := version.ValidApplianceImage(tc.image); got != tc.want {
+				t.Errorf("ValidApplianceImage(%q) = %v, want %v", tc.image, got, tc.want)
 			}
 		})
 	}

@@ -25,9 +25,9 @@ import (
 )
 
 // DeleteLegacyChecks removes diskless checks owned by the Provider rather than a CAT.
-func (r *Reconciler) DeleteLegacyChecks(ctx context.Context, provider *api.Provider) error {
+func (r *Reconciler) DeleteLegacyChecks(ctx context.Context, provider *api.Provider) (err error) {
 	list := &api.CopyApplianceList{}
-	err := r.List(ctx, list, client.InNamespace(provider.Namespace), client.MatchingLabels{
+	err = r.List(ctx, list, client.InNamespace(provider.Namespace), client.MatchingLabels{
 		api.LabelApp: api.AppForklift, api.LabelSubapp: api.SubappCheck, api.LabelProvider: string(provider.UID),
 	})
 	if err != nil {
@@ -42,11 +42,14 @@ func (r *Reconciler) DeleteLegacyChecks(ctx context.Context, provider *api.Provi
 			continue
 		}
 		err = r.Delete(ctx, probe, client.Preconditions{UID: &probe.UID})
-		if err != nil && !k8serr.IsNotFound(err) {
+		if k8serr.IsNotFound(err) {
+			err = nil
+		}
+		if err != nil {
 			return liberr.Wrap(err)
 		}
 	}
-	return nil
+	return
 }
 
 // copyApplianceTemplateSync keeps a provider's copy appliance template in step with the provider's
