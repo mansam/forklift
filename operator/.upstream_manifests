@@ -5271,7 +5271,9 @@ spec:
                 description: Target vCenter datastore.
                 type: string
               folder:
-                description: vCenter folder path (e.g. /Datacenter/vm).
+                description: Absolute vSphere VM inventory path, such as /Datacenter/vm
+                  or /Datacenter/vm/Migration.
+                pattern: ^/[^/].*
                 type: string
               network:
                 description: Port group for OVF network mapping.
@@ -5521,6 +5523,8 @@ spec:
                     type: string
                 type: object
             type: object
+        required:
+        - spec
         type: object
     served: true
     storage: true

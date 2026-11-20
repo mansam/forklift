@@ -170,13 +170,17 @@ func TestScopedProviderInventory(t *testing.T) {
 	dc1VM := simulatorVM(t, sim, "DC1")
 
 	t.Run("template import uses the selected inventory objects", func(t *testing.T) {
-		spec := api.CopyApplianceTemplateSpec{Datastore: "/DC0/datastore/LocalDS_0", Network: "/DC0/network/VM Network"}
+		spec := api.CopyApplianceTemplateSpec{
+			Datastore: "/DC0/datastore/LocalDS_0",
+			Network:   "/DC0/network/VM Network",
+			Folder:    "/DC0/vm",
+		}
 		builder := copyappliancetemplate.PlacementBuilder{Inventory: client, Client: gc.Client}
 		placement, err := builder.Build(t.Context(), spec)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if placement.FolderPath != "/DC0/vm" || placement.Network.Type != "Network" {
+		if placement.FolderPath != spec.Folder || placement.Folder != root.Reference() || placement.Network.Type != "Network" {
 			t.Fatalf("unexpected import placement: %+v", placement)
 		}
 		host := sim.Map().Get(placement.Host).(*simulator.HostSystem)
@@ -233,6 +237,20 @@ func TestScopedProviderInventory(t *testing.T) {
 		}
 	})
 
+	t.Run("template placement requires a VM folder within the scoped datacenter", func(t *testing.T) {
+		builder := copyappliancetemplate.PlacementBuilder{Inventory: client, Client: gc.Client}
+		for _, path := range []string{"", "DC0/vm", "/DC1/vm", "/DC0/datastore"} {
+			_, err := builder.Build(t.Context(), api.CopyApplianceTemplateSpec{
+				Datastore: "/DC0/datastore/LocalDS_0",
+				Network:   "/DC0/network/VM Network",
+				Folder:    path,
+			})
+			if err == nil || !strings.Contains(err.Error(), "spec.folder") {
+				t.Errorf("expected an invalid folder error for %q, got %v", path, err)
+			}
+		}
+	})
+
 	t.Run("a VM inside the scoped datacenter resolves", func(t *testing.T) {
 		_, err = client.VM(&ref.Ref{ID: dc0VM.Self.Value})
 		if err != nil {
@@ -275,6 +293,7 @@ func TestScopedProviderInventory(t *testing.T) {
 		_, err = builder.Build(t.Context(), api.CopyApplianceTemplateSpec{
 			Datastore: "/DC0/datastore/LocalDS_0",
 			Network:   "/DC0/network/VM Network",
+			Folder:    "/DC0/vm",
 		})
 		if err == nil || !strings.Contains(err.Error(), "No available import host") {
 			t.Fatalf("expected no available import host, got %v", err)

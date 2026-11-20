@@ -92,9 +92,12 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 		return
 	}
 
-	err = r.AddFinalizer(ctx, cat)
-	if err != nil {
-		return
+	// A finalizer patch can fail schema validation on legacy templates with no folder.
+	if validFolderPath(cat.Spec.Folder) {
+		err = r.AddFinalizer(ctx, cat)
+		if err != nil {
+			return
+		}
 	}
 	cat.Status.BeginStagingConditions()
 	err = r.Validate(ctx, cat)

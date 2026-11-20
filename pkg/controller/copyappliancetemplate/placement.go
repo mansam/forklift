@@ -129,7 +129,10 @@ func (r *PlacementBuilder) RootFolder() (folder inv.Folder, err error) {
 
 func (r *PlacementBuilder) folder(selection string) (folder inv.Folder, err error) {
 	folder, err = r.RootFolder()
-	if err != nil || selection == "" || selection == folder.Path {
+	if err != nil {
+		return
+	}
+	if selection == folder.Path {
 		return
 	}
 	if !strings.HasPrefix(selection, folder.Path+"/") {

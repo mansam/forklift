@@ -8,8 +8,10 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	core "k8s.io/api/core/v1"
+	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -26,12 +28,13 @@ import (
 
 var _ = Describe("CopyApplianceTemplate deployment", func() {
 	var tpl *api.CopyApplianceTemplate
+	var provider *api.Provider
 	var deps []client.Object
 	var builder *fake.ClientBuilder
 
 	BeforeEach(func() {
 		ptype := api.VSphere
-		provider := &api.Provider{
+		provider = &api.Provider{
 			ObjectMeta: meta.ObjectMeta{Namespace: "test", Name: "vcenter"},
 			Spec: api.ProviderSpec{
 				Type:     &ptype,
@@ -40,6 +43,7 @@ var _ = Describe("CopyApplianceTemplate deployment", func() {
 			},
 			Status: api.ProviderStatus{CopyApplianceSSHPublicSecret: "ssh"},
 		}
+		provider.Status.SetCondition(libcnd.Condition{Type: libcnd.Ready, Status: libcnd.True, Category: libcnd.Required})
 		deps = []client.Object{
 			provider,
 			&core.Secret{ObjectMeta: meta.ObjectMeta{Namespace: "test", Name: "creds"}},
@@ -64,7 +68,7 @@ var _ = Describe("CopyApplianceTemplate deployment", func() {
 		scheme := runtime.NewScheme()
 		Expect(core.AddToScheme(scheme)).To(Succeed())
 		Expect(api.SchemeBuilder.AddToScheme(scheme)).To(Succeed())
-		builder = fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(tpl)
+		builder = fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(tpl, provider)
 	})
 
 	pass := func(ctx context.Context, cl client.Client) (reconcile.Result, api.CopyApplianceTemplateStatus) {
@@ -108,8 +112,38 @@ var _ = Describe("CopyApplianceTemplate deployment", func() {
 		Expect(status.ObservedGeneration).To(Equal(tpl.Generation))
 	})
 
-	DescribeTable("retries missing dependencies without a spec change", func(ctx SpecContext, present int, condition string) {
-		cl := builder.WithObjects(tpl).WithObjects(deps[:present]...).Build()
+	It("reports a missing folder on a legacy template without a finalizer", func(ctx SpecContext) {
+		tpl.Spec.Folder = ""
+		tpl.Finalizers = nil
+		cl := builder.WithObjects(tpl).WithObjects(deps...).WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
+				return k8serr.NewInvalid(api.SchemeGroupVersion.WithKind("CopyApplianceTemplate").GroupKind(), tpl.Name,
+					field.ErrorList{field.Required(field.NewPath("spec", "folder"), "")})
+			},
+		}).Build()
+
+		_, status := pass(ctx, cl)
+		Expect(status.Phase).To(Equal(api.CopyApplianceTemplatePhasePending))
+		cnd := status.FindCondition(folderNotValid)
+		Expect(cnd).NotTo(BeNil())
+		Expect(cnd.Reason).To(Equal(validation.NotSet))
+	})
+
+	DescribeTable("blocks a template with an invalid folder path", func(ctx SpecContext, folder string) {
+		tpl.Spec.Folder = folder
+		cl := builder.WithObjects(tpl).WithObjects(deps...).Build()
+
+		_, status := pass(ctx, cl)
+		Expect(status.Phase).To(Equal(api.CopyApplianceTemplatePhasePending))
+		Expect(status.HasCondition(folderNotValid)).To(BeTrue())
+	},
+		Entry("relative path", "dc/vm"),
+		Entry("inventory root", "/"),
+		Entry("double leading slash", "//dc/vm"),
+	)
+
+	DescribeTable("retries missing dependencies without a spec change", func(ctx SpecContext, missing int, condition string) {
+		cl := builder.WithObjects(tpl).WithObjects(deps[:missing]...).WithObjects(deps[missing+1:]...).Build()
 		result, status := pass(ctx, cl)
 		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
 		Expect(status.Phase).To(Equal(api.CopyApplianceTemplatePhasePending))
@@ -118,9 +152,7 @@ var _ = Describe("CopyApplianceTemplate deployment", func() {
 		Expect(cnd).NotTo(BeNil())
 		Expect(cnd.Reason).To(Equal(validation.NotFound))
 
-		for _, dep := range deps[present:] {
-			Expect(cl.Create(ctx, dep)).To(Succeed())
-		}
+		Expect(cl.Create(ctx, deps[missing])).To(Succeed())
 		_, status = pass(ctx, cl)
 		Expect(status.Phase).To(Equal(api.CopyApplianceTemplatePhaseSucceeded))
 		Expect(status.IsReady()).To(BeTrue())
@@ -131,10 +163,42 @@ var _ = Describe("CopyApplianceTemplate deployment", func() {
 		Entry("SSH public key secret", 2, sshSecretNotValid),
 	)
 
-	It("retries an API read error without persisting a validation condition", func(ctx SpecContext) {
-		cl := builder.WithObjects(tpl).WithInterceptorFuncs(interceptor.Funcs{
+	It("blocks deployment for an unsupported provider", func(ctx SpecContext) {
+		provider.Spec.Settings = nil
+		cl := builder.WithObjects(tpl).WithObjects(deps...).Build()
+
+		_, status := pass(ctx, cl)
+		Expect(status.Phase).To(Equal(api.CopyApplianceTemplatePhasePending))
+		cnd := status.FindCondition(validation.ProviderNotValid)
+		Expect(cnd).NotTo(BeNil())
+		Expect(cnd.Reason).To(Equal(validation.TypeNotValid))
+	})
+
+	It("starts deployment when its provider becomes ready without a CAT spec change", func(ctx SpecContext) {
+		provider.Status.DeleteCondition(libcnd.Ready)
+		tpl.Status.Stage = api.StageBuildAndUpload
+		cl := builder.WithObjects(tpl).WithObjects(deps...).Build()
+
+		result, status := pass(ctx, cl)
+		Expect(result.RequeueAfter).To(Equal(base.SlowReQ))
+		Expect(status.Phase).To(Equal(api.CopyApplianceTemplatePhasePending))
+		Expect(status.HasCondition(validation.ProviderNotReady)).To(BeTrue())
+		Expect(status.BuildPod).To(BeNil())
+
+		Expect(cl.Get(ctx, client.ObjectKeyFromObject(provider), provider)).To(Succeed())
+		provider.Status.SetCondition(libcnd.Condition{Type: libcnd.Ready, Status: libcnd.True, Category: libcnd.Required})
+		Expect(cl.Status().Update(ctx, provider)).To(Succeed())
+
+		_, status = pass(ctx, cl)
+		Expect(status.Phase).To(Equal(api.CopyApplianceTemplatePhaseRunning))
+		Expect(status.HasBlockerCondition()).To(BeFalse())
+		Expect(status.BuildPod).NotTo(BeNil())
+	})
+
+	DescribeTable("retries an API read error without persisting a validation condition", func(ctx SpecContext, dep int) {
+		cl := builder.WithObjects(tpl).WithObjects(deps...).WithInterceptorFuncs(interceptor.Funcs{
 			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-				if _, provider := obj.(*api.Provider); provider {
+				if key == client.ObjectKeyFromObject(deps[dep]) {
 					return errors.New("API unavailable")
 				}
 				return cl.Get(ctx, key, obj, opts...)
@@ -144,7 +208,11 @@ var _ = Describe("CopyApplianceTemplate deployment", func() {
 		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
 		Expect(status.HasBlockerCondition()).To(BeFalse())
 		Expect(status.ObservedGeneration).To(Equal(tpl.Status.ObservedGeneration))
-	})
+	},
+		Entry("provider", 0),
+		Entry("credentials secret", 1),
+		Entry("SSH public key secret", 2),
+	)
 
 	It("creates a build pod and reuses it while the upload is running", func(ctx SpecContext) {
 		tpl.Finalizers = nil

@@ -40,9 +40,15 @@ func (r *Reconciler) Validate(ctx context.Context, cat *api.CopyApplianceTemplat
 	if err != nil {
 		return
 	}
+	if cat.Status.HasBlockerCondition() {
+		return
+	}
 
-	cat.Status.Referenced.SSHPublicKey, err = r.validateSSHSecret(ctx, cat)
-	return
+	err = r.validateCredentials(ctx, cat)
+	if err != nil {
+		return
+	}
+	return r.validateSSHSecret(ctx, cat)
 }
 
 func (r *Reconciler) validateRequiredFields(cat *api.CopyApplianceTemplate) {
@@ -82,25 +88,42 @@ func (r *Reconciler) validateRequiredFields(cat *api.CopyApplianceTemplate) {
 			Message:  "spec.network is required.",
 		})
 	}
+	if !validFolderPath(cat.Spec.Folder) {
+		cnd := libcnd.Condition{
+			Type:     folderNotValid,
+			Status:   libcnd.True,
+			Category: libcnd.Critical,
+			Reason:   "NotValid",
+			Message:  "spec.folder must be an absolute vSphere VM inventory path.",
+		}
+		if cat.Spec.Folder == "" {
+			cnd.Reason = validation.NotSet
+			cnd.Message = "spec.folder is required."
+		}
+		cat.Status.SetCondition(cnd)
+	}
+}
+
+func validFolderPath(folder string) bool {
+	return len(folder) > 1 && path.IsAbs(folder) && folder[1] != '/'
 }
 
 func (r *Reconciler) validateProvider(ctx context.Context, cat *api.CopyApplianceTemplate) (err error) {
 	ref := cat.Spec.Provider
 	provider := &api.Provider{}
 	err = r.Get(ctx, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}, provider)
+	if k8serr.IsNotFound(err) {
+		cat.Status.SetCondition(libcnd.Condition{
+			Type:     validation.ProviderNotValid,
+			Status:   libcnd.True,
+			Category: libcnd.Critical,
+			Reason:   validation.NotFound,
+			Message:  fmt.Sprintf("Provider %s not found.", path.Join(ref.Namespace, ref.Name)),
+		})
+		return nil
+	}
 	if err != nil {
-		if k8serr.IsNotFound(err) {
-			cat.Status.SetCondition(libcnd.Condition{
-				Type:     validation.ProviderNotValid,
-				Status:   libcnd.True,
-				Category: libcnd.Critical,
-				Reason:   validation.NotFound,
-				Message:  fmt.Sprintf("Provider %s not found.", path.Join(ref.Namespace, ref.Name)),
-			})
-			return
-		}
-		err = liberr.Wrap(err)
-		return
+		return liberr.Wrap(err)
 	}
 
 	if !provider.ScopedVSphere() {
@@ -128,7 +151,38 @@ func (r *Reconciler) validateProvider(ctx context.Context, cat *api.CopyApplianc
 	return
 }
 
-func (r *Reconciler) validateSSHSecret(ctx context.Context, cat *api.CopyApplianceTemplate) (key string, err error) {
+func (r *Reconciler) validateCredentials(ctx context.Context, cat *api.CopyApplianceTemplate) (err error) {
+	ref := cat.Status.Referenced.Provider.Spec.Secret
+	if ref.Name == "" || ref.Namespace == "" {
+		cat.Status.SetCondition(libcnd.Condition{
+			Type:     providerSecretNotValid,
+			Status:   libcnd.True,
+			Category: libcnd.Critical,
+			Reason:   validation.NotSet,
+			Message:  "The provider must reference a vCenter credentials secret.",
+		})
+		return
+	}
+	secret := &core.Secret{}
+	err = r.Get(ctx, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}, secret)
+	if k8serr.IsNotFound(err) {
+		cat.Status.SetCondition(libcnd.Condition{
+			Type:     providerSecretNotValid,
+			Status:   libcnd.True,
+			Category: libcnd.Critical,
+			Reason:   validation.NotFound,
+			Message:  fmt.Sprintf("vCenter credentials secret %s/%s not found.", ref.Namespace, ref.Name),
+		})
+		return nil
+	}
+	if err != nil {
+		return liberr.Wrap(err)
+	}
+	cat.Status.Referenced.Credentials = secret
+	return
+}
+
+func (r *Reconciler) validateSSHSecret(ctx context.Context, cat *api.CopyApplianceTemplate) (err error) {
 	provider := cat.Status.Referenced.Provider
 	name := provider.Status.CopyApplianceSSHPublicSecret
 	if name == "" {
@@ -151,13 +205,12 @@ func (r *Reconciler) validateSSHSecret(ctx context.Context, cat *api.CopyApplian
 			Reason:   validation.NotFound,
 			Message:  fmt.Sprintf("Copy appliance SSH public key secret %s/%s not found.", provider.Namespace, name),
 		})
-		return "", nil
+		return nil
 	}
 	if err != nil {
-		err = liberr.Wrap(err)
-		return
+		return liberr.Wrap(err)
 	}
-	key = string(secret.Data["public-key"])
+	key := string(secret.Data["public-key"])
 	if key == "" {
 		cat.Status.SetCondition(libcnd.Condition{
 			Type:     sshSecretNotValid,
@@ -166,7 +219,9 @@ func (r *Reconciler) validateSSHSecret(ctx context.Context, cat *api.CopyApplian
 			Reason:   "DataError",
 			Message:  fmt.Sprintf("Copy appliance SSH public key secret %s/%s has no public-key data.", provider.Namespace, name),
 		})
+		return
 	}
+	cat.Status.Referenced.SSHPublicKey = key
 	return
 }
 

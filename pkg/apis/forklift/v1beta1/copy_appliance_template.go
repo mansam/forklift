@@ -74,9 +74,9 @@ type CopyApplianceTemplateSpec struct {
 	// Canonical inventory path of the target datastore.
 	// +kubebuilder:validation:Pattern=`^/[^/].*`
 	Datastore string `json:"datastore"`
-	// Canonical VM folder path. Defaults to the provider's VM root folder.
-	// +optional
-	Folder string `json:"folder,omitempty"`
+	// Absolute vSphere VM inventory path, such as /Datacenter/vm or /Datacenter/vm/Migration.
+	// +kubebuilder:validation:Pattern=`^/[^/].*`
+	Folder string `json:"folder"`
 	// Canonical inventory path of the appliance port group.
 	// +kubebuilder:validation:Pattern=`^/[^/].*`
 	Network string `json:"network"`
@@ -156,7 +156,7 @@ type CopyApplianceTemplateReferenced struct {
 type CopyApplianceTemplate struct {
 	meta.TypeMeta   `json:",inline"`
 	meta.ObjectMeta `json:"metadata,omitempty"`
-	Spec            CopyApplianceTemplateSpec   `json:"spec,omitempty"`
+	Spec            CopyApplianceTemplateSpec   `json:"spec"`
 	Status          CopyApplianceTemplateStatus `json:"status,omitempty"`
 }
 

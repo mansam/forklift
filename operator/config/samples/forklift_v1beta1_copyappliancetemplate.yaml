@@ -9,4 +9,4 @@ spec:
     namespace: openshift-mtv
   datastore: /Datacenter/datastore/datastore1
   network: /Datacenter/network/VM Network
-  # folder: /Datacenter/vm/Migration
+  folder: /Datacenter/vm
