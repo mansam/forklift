@@ -131,9 +131,9 @@ func (r *Reconciler) NeedsReconcile(cat *api.CopyApplianceTemplate) bool {
 	switch cat.Status.Phase {
 	case api.CopyApplianceTemplatePhaseSucceeded:
 		verdict := checkVerdict(cat)
-		return verdict == nil || verdict.Reason != checkPassed
+		return verdict == nil || verdict.Reason != api.CopyApplianceCheckPassed
 	case api.CopyApplianceTemplatePhaseFailed:
-		return cat.Status.FindCondition(checkCondition) != nil && checkVerdict(cat) == nil
+		return cat.Status.FindCondition(api.CopyApplianceChecked) != nil && checkVerdict(cat) == nil
 	default:
 		return true
 	}

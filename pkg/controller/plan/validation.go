@@ -593,7 +593,7 @@ func (r *Reconciler) validateCopyAppliance(ctx *plancontext.Context) error {
 	if provider == nil {
 		return nil
 	}
-	copyApplianceTemplate, err := copyApplianceTemplateForProvider(r.Client, provider)
+	cat, err := copyApplianceTemplateForProvider(r.Client, provider)
 	if err != nil {
 		if k8serr.IsNotFound(err) {
 			plan.Status.SetCondition(libcnd.Condition{
@@ -607,13 +607,18 @@ func (r *Reconciler) validateCopyAppliance(ctx *plancontext.Context) error {
 		}
 		return err
 	}
-	if copyApplianceTemplate.Status.Phase != api.CopyApplianceTemplatePhaseSucceeded {
+	status := &cat.Status
+	// Older templates reported Ready after upload without verifying a deployment.
+	verdict := status.FindCondition(api.CopyApplianceChecked)
+	verified := verdict != nil && verdict.Status == True && verdict.Reason == api.CopyApplianceCheckPassed
+	if !status.IsReady() || status.Phase != api.CopyApplianceTemplatePhaseSucceeded ||
+		status.ObservedGeneration != cat.Generation || status.Template.Moref == "" || !verified {
 		plan.Status.SetCondition(libcnd.Condition{
 			Type:     CopyApplianceTemplateNotReady,
 			Status:   True,
 			Category: api.CategoryCritical,
 			Reason:   NotValid,
-			Message:  fmt.Sprintf("Copy appliance template %q is not ready (phase=%s).", copyApplianceTemplate.Name, copyApplianceTemplate.Status.Phase),
+			Message:  fmt.Sprintf("Copy appliance template %q must be ready and verified for its current generation and have a vSphere managed object reference (phase=%s).", cat.Name, status.Phase),
 		})
 	}
 

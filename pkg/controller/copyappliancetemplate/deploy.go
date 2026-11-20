@@ -19,7 +19,7 @@ import (
 
 // PrepareDeployment resets the stage for a new generation or resumes verification of a legacy template.
 func (r *Reconciler) PrepareDeployment(cat *api.CopyApplianceTemplate) {
-	cat.Status.DeleteCondition(checkCondition)
+	cat.Status.DeleteCondition(api.CopyApplianceChecked)
 	if cat.Status.ObservedGeneration < cat.Generation {
 		cat.Status.Stage = api.StageEnsureTemplate
 		return

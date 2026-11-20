@@ -40,6 +40,13 @@ const (
 const (
 	CopyApplianceTemplateFailed   = "CopyApplianceTemplateFailed"
 	CopyApplianceTemplateUpToDate = "TemplateUpToDate"
+	CopyApplianceChecked          = "CopyApplianceChecked"
+)
+
+// Reasons for the CopyApplianceChecked condition.
+const (
+	CopyApplianceCheckPassed = "CopyApplianceCheckPassed"
+	CopyApplianceCheckFailed = "CopyApplianceCheckFailed"
 )
 
 // CopyApplianceTemplateResources defines CPU and memory for the OVF descriptor.

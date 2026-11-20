@@ -22,9 +22,6 @@ import (
 const (
 	checkDeadline        = 30 * time.Minute
 	checkInputAnnotation = "forklift.konveyor.io/check-input"
-	checkCondition       = "CopyApplianceChecked"
-	checkPassed          = "CopyApplianceCheckPassed"
-	checkFailed          = "CopyApplianceCheckFailed"
 )
 
 // Verify creates or observes the diskless check for the current template artifact.
@@ -63,18 +60,18 @@ func (r *Reconciler) Verify(ctx context.Context, cat *api.CopyApplianceTemplate)
 		cat.Status.Message = fmt.Sprintf("Copy appliance verification is running (%s).", probe.Status.Phase)
 		return false, nil
 	}
-	reason := checkPassed
+	reason := api.CopyApplianceCheckPassed
 	message := "Copy appliance verification passed."
 	if failure != "" {
-		reason = checkFailed
+		reason = api.CopyApplianceCheckFailed
 		message = fmt.Sprintf("Copy appliance verification failed: %s.", failure)
 		r.fail(cat, liberr.New(message))
 	}
 	cat.Status.SetCondition(libcnd.Condition{
-		Type: checkCondition, Status: libcnd.True, Category: libcnd.Advisory,
+		Type: api.CopyApplianceChecked, Status: libcnd.True, Category: libcnd.Advisory,
 		Reason: reason, Message: message, Durable: true, Items: []string{input},
 	})
-	return reason == checkPassed, nil
+	return reason == api.CopyApplianceCheckPassed, nil
 }
 
 // CreateCheck creates a CAT-owned appliance with the fingerprint of the tested artifact.
@@ -142,7 +139,7 @@ func (r *Reconciler) DeleteCheck(ctx context.Context, probe *api.CopyAppliance) 
 }
 
 func checkVerdict(cat *api.CopyApplianceTemplate) *libcnd.Condition {
-	cnd := cat.Status.FindCondition(checkCondition)
+	cnd := cat.Status.FindCondition(api.CopyApplianceChecked)
 	if cnd != nil && cnd.Status == libcnd.True && len(cnd.Items) == 1 && cnd.Items[0] == checkInput(cat) {
 		return cnd
 	}
