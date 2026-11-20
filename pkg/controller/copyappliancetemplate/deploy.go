@@ -18,16 +18,14 @@ import (
 	libvsphere "github.com/kubev2v/forklift/pkg/lib/vsphere"
 )
 
-// PrepareDeployment resets the stage for a new generation or resumes verification of a legacy template.
+// PrepareDeployment resets the stage for a new generation or an outdated verification result.
 func (r *Reconciler) PrepareDeployment(cat *api.CopyApplianceTemplate) {
-	cat.Status.DeleteCondition(api.CopyApplianceChecked)
 	if cat.Status.ObservedGeneration < cat.Generation {
 		cat.Status.Stage = api.StageEnsureTemplate
-		return
-	}
-	if cat.Status.Phase == api.CopyApplianceTemplatePhaseSucceeded || cat.Status.Stage == api.StageTemplateFinished {
+	} else if cat.Status.Stage == api.StageTemplateFinished && cat.Status.HasCondition(api.CopyApplianceChecked) {
 		cat.Status.Stage = api.StageVerifyAppliance
 	}
+	cat.Status.DeleteCondition(api.CopyApplianceChecked)
 }
 
 // Deploy reconciles one deployment stage using dependencies resolved by Validate.
@@ -36,7 +34,7 @@ func (r *Reconciler) Deploy(ctx context.Context, cat *api.CopyApplianceTemplate)
 	cat.Status.CompletionTime = nil
 
 	switch cat.Status.Stage {
-	case "", api.StageEnsurePrerequisites, api.StageEnsureTemplate:
+	case "", api.StageEnsureTemplate:
 		cat.Status.Stage = api.StageEnsureTemplate
 		var wait time.Duration
 		wait, err = r.probes(cat).CleanupCheck(ctx)

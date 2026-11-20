@@ -22,7 +22,6 @@ import (
 
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
 	"github.com/kubev2v/forklift/pkg/controller/base"
-	libcnd "github.com/kubev2v/forklift/pkg/lib/condition"
 	libcontainer "github.com/kubev2v/forklift/pkg/lib/inventory/container"
 )
 
@@ -52,34 +51,15 @@ var _ = DescribeTable("Provider reconciles independently of its copy appliance t
 		p.Spec.URL = url.String()
 		p.Finalizers = []string{api.VSphereProviderFinalizer}
 		p.Status.SecretResourceVersion = "1"
-		p.Status.SetCondition(
-			libcnd.Condition{Type: "CopyApplianceChecked", Status: libcnd.True, Category: libcnd.Advisory, Durable: true},
-			libcnd.Condition{Type: "CopyApplianceCheckNotReady", Status: libcnd.True, Category: libcnd.Critical},
-		)
 		secret := &core.Secret{
 			ObjectMeta: meta.ObjectMeta{Name: "creds", Namespace: p.Namespace, ResourceVersion: "1"},
 			Data:       map[string][]byte{"user": []byte(server.URL.User.Username()), "password": []byte(password), "insecureSkipVerify": []byte("true")},
 		}
 		p.Spec.Secret = core.ObjectReference{Namespace: secret.Namespace, Name: secret.Name}
 		scheme := templateScheme(GinkgoT())
-		legacy := &api.CopyAppliance{ObjectMeta: meta.ObjectMeta{
-			Name: "forklift-copy-check-abcde", Namespace: p.Namespace,
-			Labels: map[string]string{api.LabelApp: api.AppForklift, api.LabelSubapp: api.SubappCheck, api.LabelProvider: string(p.UID)},
-		}}
-		Expect(controllerutil.SetControllerReference(p, legacy, scheme)).To(Succeed())
-		migration := legacy.DeepCopy()
-		migration.Name = "forklift-copy-migration"
-		migration.Labels[api.LabelSubapp] = api.SubappAppliance
-		migration.Labels[api.LabelMigration] = "migration-uid"
-		b := fake.NewClientBuilder().WithScheme(scheme).WithObjects(p, secret, legacy, migration).
+		b := fake.NewClientBuilder().WithScheme(scheme).WithObjects(p, secret).
 			WithStatusSubresource(p, &api.CopyApplianceTemplate{}).
 			WithInterceptorFuncs(interceptor.Funcs{
-				Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-					if obj.GetName() == legacy.Name && phase == api.CopyApplianceTemplatePhasePending {
-						return errors.New("legacy check deletion unavailable")
-					}
-					return cl.Delete(ctx, obj, opts...)
-				},
 				Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 					if _, ok := obj.(*api.CopyApplianceTemplate); ok && phase == api.CopyApplianceTemplatePhaseFailed {
 						return errors.New("template sync rejected")
@@ -93,10 +73,13 @@ var _ = DescribeTable("Provider reconciles independently of its copy appliance t
 			cat.Status.Phase = phase
 			cat.Status.Template.Moref = "vm-900"
 			b.WithObjects(cat)
-			probe := legacy.DeepCopy()
-			probe.Name = "forklift-copy-check-cat-uid"
-			probe.Labels[api.LabelCopyApplianceTemplateUID] = string(cat.UID)
-			probe.OwnerReferences = nil
+			probe := &api.CopyAppliance{ObjectMeta: meta.ObjectMeta{
+				Name: "forklift-copy-check-cat-uid", Namespace: p.Namespace,
+				Labels: map[string]string{
+					api.LabelApp: api.AppForklift, api.LabelSubapp: api.SubappCheck,
+					api.LabelProvider: string(p.UID), api.LabelCopyApplianceTemplateUID: string(cat.UID),
+				},
+			}}
 			Expect(controllerutil.SetControllerReference(cat, probe, scheme)).To(Succeed())
 			b.WithObjects(probe)
 		}
@@ -110,22 +93,18 @@ var _ = DescribeTable("Provider reconciles independently of its copy appliance t
 		Expect(cl.Get(ctx, key, p)).To(Succeed())
 		Expect(p.Status.IsReady()).To(BeTrue())
 		Expect(p.Status.HasBlockerCondition()).To(BeFalse())
-		Expect(p.Status.HasAnyCondition("CopyApplianceChecked", "CopyApplianceCheckNotReady")).To(BeFalse())
+		Expect(p.Status.HasCondition(api.CopyApplianceChecked)).To(BeFalse())
 		for _, name := range []string{p.Status.CopyApplianceSSHPublicSecret, p.Status.CopyApplianceSSHPrivateSecret} {
 			Expect(cl.Get(ctx, client.ObjectKey{Namespace: p.Namespace, Name: name}, &core.Secret{})).To(Succeed())
 		}
 		list := &api.CopyApplianceList{}
 		Expect(cl.List(ctx, list)).To(Succeed())
-		want := 1
-		if phase != "" {
-			want++
-			Expect(cl.Get(ctx, client.ObjectKey{Namespace: p.Namespace, Name: "forklift-copy-check-cat-uid"}, &api.CopyAppliance{})).To(Succeed())
+		if phase == "" {
+			Expect(list.Items).To(BeEmpty())
+			return
 		}
-		if phase == api.CopyApplianceTemplatePhasePending {
-			want++
-		}
-		Expect(list.Items).To(HaveLen(want))
-		Expect(cl.Get(ctx, client.ObjectKeyFromObject(migration), migration)).To(Succeed())
+		Expect(list.Items).To(HaveLen(1))
+		Expect(list.Items[0].Name).To(Equal("forklift-copy-check-cat-uid"))
 	},
 	Entry("when no CAT exists", api.CopyApplianceTemplatePhase("")),
 	Entry("when a CAT is pending", api.CopyApplianceTemplatePhasePending),

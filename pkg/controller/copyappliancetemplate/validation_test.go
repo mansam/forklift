@@ -8,10 +8,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	core "k8s.io/api/core/v1"
-	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -111,23 +109,6 @@ var _ = Describe("CopyApplianceTemplate deployment", func() {
 		Expect(status.IsReady()).To(BeFalse())
 		Expect(status.HasCondition(templateNameNotValid, folderNotValid, datastoreNotValid, networkNotValid)).To(BeTrue())
 		Expect(status.ObservedGeneration).To(Equal(tpl.Generation))
-	})
-
-	It("reports a missing folder on a legacy template without a finalizer", func(ctx SpecContext) {
-		tpl.Spec.Folder = ""
-		tpl.Finalizers = nil
-		cl := builder.WithObjects(tpl).WithObjects(deps...).WithInterceptorFuncs(interceptor.Funcs{
-			Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
-				return k8serr.NewInvalid(api.SchemeGroupVersion.WithKind("CopyApplianceTemplate").GroupKind(), tpl.Name,
-					field.ErrorList{field.Required(field.NewPath("spec", "folder"), "")})
-			},
-		}).Build()
-
-		_, status := pass(ctx, cl)
-		Expect(status.Phase).To(Equal(api.CopyApplianceTemplatePhasePending))
-		cnd := status.FindCondition(folderNotValid)
-		Expect(cnd).NotTo(BeNil())
-		Expect(cnd.Reason).To(Equal(validation.NotSet))
 	})
 
 	DescribeTable("blocks a template with an invalid folder path", func(ctx SpecContext, folder string) {

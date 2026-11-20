@@ -29,11 +29,10 @@ const (
 type CopyApplianceTemplateStage string
 
 const (
-	StageEnsurePrerequisites CopyApplianceTemplateStage = "EnsurePrerequisites"
-	StageEnsureTemplate      CopyApplianceTemplateStage = "EnsureTemplate"
-	StageBuildAndUpload      CopyApplianceTemplateStage = "BuildAndUpload"
-	StageVerifyAppliance     CopyApplianceTemplateStage = "VerifyAppliance"
-	StageTemplateFinished    CopyApplianceTemplateStage = "Finished"
+	StageEnsureTemplate   CopyApplianceTemplateStage = "EnsureTemplate"
+	StageBuildAndUpload   CopyApplianceTemplateStage = "BuildAndUpload"
+	StageVerifyAppliance  CopyApplianceTemplateStage = "VerifyAppliance"
+	StageTemplateFinished CopyApplianceTemplateStage = "Finished"
 )
 
 // Condition types set on CopyApplianceTemplate status.

@@ -15,7 +15,6 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
-	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	k8sutil "sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -23,34 +22,6 @@ import (
 	liberr "github.com/kubev2v/forklift/pkg/lib/error"
 	"github.com/kubev2v/forklift/pkg/nbd-container/announce"
 )
-
-// DeleteLegacyChecks removes diskless checks owned by the Provider rather than a CAT.
-func (r *Reconciler) DeleteLegacyChecks(ctx context.Context, provider *api.Provider) (err error) {
-	list := &api.CopyApplianceList{}
-	err = r.List(ctx, list, client.InNamespace(provider.Namespace), client.MatchingLabels{
-		api.LabelApp: api.AppForklift, api.LabelSubapp: api.SubappCheck, api.LabelProvider: string(provider.UID),
-	})
-	if err != nil {
-		return liberr.Wrap(err)
-	}
-	for i := range list.Items {
-		probe := &list.Items[i]
-		owner := meta.GetControllerOfNoCopy(probe)
-		if owner == nil || owner.UID != provider.UID || owner.Name != provider.Name ||
-			owner.Kind != "Provider" || owner.APIVersion != api.SchemeGroupVersion.String() ||
-			probe.Labels[api.LabelMigration] != "" || len(probe.Spec.AttachDisks) != 0 || !probe.DeletionTimestamp.IsZero() {
-			continue
-		}
-		err = r.Delete(ctx, probe, client.Preconditions{UID: &probe.UID})
-		if k8serr.IsNotFound(err) {
-			err = nil
-		}
-		if err != nil {
-			return liberr.Wrap(err)
-		}
-	}
-	return
-}
 
 // copyApplianceTemplateSync keeps a provider's copy appliance template in step with the provider's
 // settings and the controller's own image settings. The template itself is

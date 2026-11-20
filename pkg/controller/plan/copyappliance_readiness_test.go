@@ -82,9 +82,10 @@ var _ = Describe("Plan copy appliance readiness", func() {
 		objects = []client.Object{p, src, dst, net, storage, secret}
 	})
 
-	It("blocks on a legacy Ready template until a successful verdict is recorded", func(ctx SpecContext) {
+	It("waits for template verification before the Plan becomes ready", func(ctx SpecContext) {
 		verdict := *cat.Status.FindCondition(api.CopyApplianceChecked)
-		cat.Status.DeleteCondition(api.CopyApplianceChecked)
+		cat.Status.DeleteCondition(api.CopyApplianceChecked, libcnd.Ready)
+		cat.Status.Phase = api.CopyApplianceTemplatePhaseRunning
 		r := planReadinessReconciler(p, append(objects, cat))
 		result := reconcilePlanReadiness(ctx, r, p)
 		Expect(p.Status.IsReady()).To(BeFalse())
@@ -92,7 +93,8 @@ var _ = Describe("Plan copy appliance readiness", func() {
 		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
 
 		Expect(r.Get(ctx, client.ObjectKeyFromObject(cat), cat)).To(Succeed())
-		cat.Status.SetCondition(verdict)
+		cat.Status.Phase = api.CopyApplianceTemplatePhaseSucceeded
+		cat.Status.SetCondition(verdict, libcnd.Condition{Type: libcnd.Ready, Status: libcnd.True, Category: libcnd.Required})
 		Expect(r.Status().Update(ctx, cat)).To(Succeed())
 		reconcilePlanReadiness(ctx, r, p)
 		Expect(p.Status.IsReady()).To(BeTrue())

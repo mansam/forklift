@@ -215,7 +215,6 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 	// Begin staging conditions.
 	provider.Status.Phase = Staging
 	provider.Status.BeginStagingConditions()
-	provider.Status.DeleteCondition("CopyApplianceChecked", "CopyApplianceCheckNotReady")
 
 	defer func() {
 		// This must be called before updateProviderStatus to clean up unstaged conditions
@@ -297,10 +296,6 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 			if err != nil {
 				r.Log.Error(err, "Failed to reconcile copy appliance template for vSphere provider.")
 			}
-		}
-		err = r.DeleteLegacyChecks(ctx, provider)
-		if err != nil {
-			r.Log.Error(err, "Failed to remove legacy copy appliance checks.")
 		}
 	}
 

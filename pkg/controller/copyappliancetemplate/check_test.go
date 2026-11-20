@@ -75,7 +75,7 @@ var _ = Describe("CopyApplianceTemplate verification", func() {
 				BaseDisk: api.CopyApplianceTemplateBaseDisk{ContainerImage: "quay.io/example/base:v1"},
 			},
 			Status: api.CopyApplianceTemplateStatus{
-				Phase: api.CopyApplianceTemplatePhaseRunning, Stage: api.StageTemplateFinished, ObservedGeneration: 1,
+				Phase: api.CopyApplianceTemplatePhaseRunning, Stage: api.StageVerifyAppliance, ObservedGeneration: 1,
 				Template: api.TemplateStatus{Moref: "vm-900"},
 			},
 		}
@@ -132,32 +132,6 @@ var _ = Describe("CopyApplianceTemplate verification", func() {
 		Expect(cl.Status().Update(ctx, probe)).To(Succeed())
 	}
 
-	It("verifies a legacy successful CAT without rebuilding it", func(ctx SpecContext) {
-		cat.Status.Phase = api.CopyApplianceTemplatePhaseSucceeded
-		cat.Status.SetCondition(libcnd.Condition{Type: libcnd.Ready, Status: libcnd.True})
-		provider.Status.DeleteCondition(libcnd.Ready)
-		cl := builder.WithObjects(cat).Build()
-		advance(ctx, cl)
-		Expect(cat.Status.Phase).To(Equal(api.CopyApplianceTemplatePhasePending))
-		Expect(cat.Status.IsReady()).To(BeFalse())
-		Expect(probes(ctx, cl)).To(BeEmpty())
-		Expect(cl.Get(ctx, client.ObjectKeyFromObject(provider), provider)).To(Succeed())
-		provider.Status.SetCondition(libcnd.Condition{Type: libcnd.Ready, Status: libcnd.True})
-		Expect(cl.Status().Update(ctx, provider)).To(Succeed())
-
-		spec := cat.Spec.DeepCopy()
-		probe := start(ctx, cl)
-		Expect(cat.Status.Template.Moref).To(Equal("vm-900"))
-		Expect(cat.Status.BuildPod).To(BeNil())
-		Expect(cat.Spec).To(Equal(*spec))
-		Expect(meta.IsControlledBy(probe, cat)).To(BeTrue())
-		Expect(probe.Spec.AttachDisks).To(BeEmpty())
-		Expect(probe.Namespace).To(Equal(cat.Namespace))
-		advance(ctx, cl)
-		Expect(probes(ctx, cl)).To(HaveLen(1))
-		Expect(cat.Status.Phase).To(Equal(api.CopyApplianceTemplatePhaseRunning))
-	})
-
 	DescribeTable("verifies the vSphere template after deployment", func(ctx SpecContext, reuse bool) {
 		moref := simulateCheckArtifact(ctx, cat, provider, credentials, inventoryByKey)
 		cat.Status = api.CopyApplianceTemplateStatus{ObservedGeneration: cat.Generation}
@@ -176,6 +150,8 @@ var _ = Describe("CopyApplianceTemplate verification", func() {
 		Expect(cat.Status.Template.Moref).To(Equal(moref))
 		Expect(cat.Status.IsReady()).To(BeFalse())
 		probe := start(ctx, cl)
+		Expect(meta.IsControlledBy(probe, cat)).To(BeTrue())
+		Expect(probe.Spec.AttachDisks).To(BeEmpty())
 		Expect(probe.Spec.Template).To(Equal(path.Join(cat.Spec.Folder, cat.Spec.TemplateName)))
 		outcome(ctx, cl, probe, api.PhaseReleased, true)
 		if reuse {
