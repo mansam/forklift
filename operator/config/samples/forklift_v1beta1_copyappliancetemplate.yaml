@@ -1,15 +1,12 @@
 apiVersion: forklift.konveyor.io/v1beta1
 kind: CopyApplianceTemplate
 metadata:
-  name: nbdkit-copy-appliance-template
-  namespace: copyApplianceTemplate-e2e
+  name: vcenter-copy-appliance-template
+  namespace: openshift-mtv
 spec:
   provider:
     name: vcenter
     namespace: openshift-mtv
-  baseDisk:
-    containerImage: registry.redhat.io/rhel9/rhel-guest-image:latest
-  templateName: nbdkit-copy-appliance-template
-  datastore: datastore1
-  folder: /Datacenter/vm
-  network: "VM Network"
+  datastore: /Datacenter/datastore/datastore1
+  network: /Datacenter/network/VM Network
+  # folder: /Datacenter/vm/Migration

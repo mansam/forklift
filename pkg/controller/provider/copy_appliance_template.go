@@ -264,11 +264,7 @@ func (s *copyApplianceTemplateSync) Run(ctx context.Context) error {
 	if !inventoryReady(s.provider) {
 		return nil
 	}
-	datastore := s.provider.Setting(api.CopyApplianceDatastore)
-	folder := s.provider.Setting(api.CopyApplianceFolder)
-	network := s.provider.Setting(api.CopyApplianceNetwork)
-	if Settings.BaseDiskContainerImage == "" ||
-		datastore == "" || folder == "" || network == "" {
+	if Settings.BaseDiskContainerImage == "" {
 		return nil
 	}
 
@@ -287,9 +283,7 @@ func (s *copyApplianceTemplateSync) Run(ctx context.Context) error {
 	}
 
 	found := template.DeepCopy()
-	// Fields the provider dictates. The rest — TransferNetwork and
-	// NodeSelector — belong to whoever created the template and are left
-	// as found.
+	// The template request owns placement; provider reconciliation updates build settings.
 	template.Spec.Provider = v1.ObjectReference{
 		Name:      s.provider.Name,
 		Namespace: s.provider.Namespace,
@@ -302,9 +296,6 @@ func (s *copyApplianceTemplateSync) Run(ctx context.Context) error {
 		CPU:       Settings.TemplateCPU,
 		MemoryMiB: Settings.TemplateMemoryMiB,
 	}
-	template.Spec.Datastore = datastore
-	template.Spec.Folder = folder
-	template.Spec.Network = network
 	template.Spec.BuilderImage = Settings.BuilderImage
 
 	if err = k8sutil.SetControllerReference(s.provider, template, s.client.Scheme()); err != nil {

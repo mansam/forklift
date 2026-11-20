@@ -1,10 +1,10 @@
 ---
-# Example vSphere Provider with copyApplianceTemplate / copy-appliance placement settings.
+# Datacenter-scoped provider for the CopyApplianceTemplate sample.
 # Pair with forklift_v1beta1_forkliftcontroller_copyApplianceTemplate.yaml for images + feature gate.
 apiVersion: forklift.konveyor.io/v1beta1
 kind: Provider
 metadata:
-  name: vsphere
+  name: vcenter
   namespace: openshift-mtv
 spec:
   type: vsphere
@@ -13,7 +13,4 @@ spec:
     name: vsphere
     namespace: openshift-mtv
   settings:
-    copyApplianceDatastore: datastore1
-    copyApplianceFolder: /Datacenter/vm
-    copyApplianceNetwork: VM Network
-    copyApplianceResourcePool: /Datacenter/host/my-cluster/Resources
+    datacenter: Datacenter

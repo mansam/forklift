@@ -66,14 +66,19 @@ type CopyApplianceTemplateSpec struct {
 	// Reference to a vSphere Provider.
 	Provider core.ObjectReference `json:"provider"`
 	// Base containerdisk image for overlay customization.
-	BaseDisk CopyApplianceTemplateBaseDisk `json:"baseDisk"`
+	// +optional
+	BaseDisk CopyApplianceTemplateBaseDisk `json:"baseDisk,omitempty"`
 	// vCenter template name after OVF import.
-	TemplateName string `json:"templateName"`
-	// Target vCenter datastore.
+	// +optional
+	TemplateName string `json:"templateName,omitempty"`
+	// Canonical inventory path of the target datastore.
+	// +kubebuilder:validation:Pattern=`^/[^/].*`
 	Datastore string `json:"datastore"`
-	// vCenter folder path (e.g. /Datacenter/vm).
-	Folder string `json:"folder"`
-	// Port group for OVF network mapping.
+	// Canonical VM folder path. Defaults to the provider's VM root folder.
+	// +optional
+	Folder string `json:"folder,omitempty"`
+	// Canonical inventory path of the appliance port group.
+	// +kubebuilder:validation:Pattern=`^/[^/].*`
 	Network string `json:"network"`
 	// Multus NAD for the OVA build pod (same as Plan.spec.transferNetwork).
 	// +optional
@@ -127,6 +132,15 @@ type CopyApplianceTemplateStatus struct {
 	Template TemplateStatus `json:"template,omitempty"`
 	// +optional
 	CompletionTime *meta.Time `json:"completionTime,omitempty"`
+	// Referenced contains dependencies resolved during validation and is not persisted.
+	Referenced CopyApplianceTemplateReferenced `json:"-"`
+}
+
+// CopyApplianceTemplateReferenced contains the resolved inputs for deployment.
+type CopyApplianceTemplateReferenced struct {
+	Provider     *Provider
+	Credentials  *core.Secret
+	SSHPublicKey string
 }
 
 // +genclient

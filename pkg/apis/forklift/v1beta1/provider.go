@@ -269,3 +269,8 @@ func (p *Provider) CopyApplianceNbdSsl() bool {
 func (p *Provider) CopyApplianceTemplateName() string {
 	return p.Name + "-copy-appliance-template"
 }
+
+// ScopedVSphere reports whether this is a datacenter-scoped vSphere provider.
+func (p *Provider) ScopedVSphere() bool {
+	return p.Type() == VSphere && p.Setting(Datacenter) != ""
+}

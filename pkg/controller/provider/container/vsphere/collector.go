@@ -344,7 +344,8 @@ type Collector struct {
 	// The datacenter the `datacenter` setting restricts collection to,
 	// resolved to its managed object reference at connect. Nil when the
 	// provider is not restricted.
-	datacenter *types.ManagedObjectReference
+	datacenter     *types.ManagedObjectReference
+	datacenterPath string
 }
 
 // New collector.
@@ -881,6 +882,7 @@ func (r *Collector) validateServerType() error {
 // managed object reference.
 func (r *Collector) resolveDatacenter(ctx context.Context) (err error) {
 	r.datacenter = nil
+	r.datacenterPath = ""
 	name := r.provider.Spec.Settings[api.Datacenter]
 	if name == "" {
 		return
@@ -895,6 +897,7 @@ func (r *Collector) resolveDatacenter(ctx context.Context) (err error) {
 	}
 	ref := dc.Reference()
 	r.datacenter = &ref
+	r.datacenterPath = dc.InventoryPath
 	return
 }
 
@@ -1264,6 +1267,7 @@ func (r *Collector) selectAdapter(u types.ObjectUpdate) (Adapter, bool) {
 	case Datacenter:
 		adapter = &DatacenterAdapter{
 			model: model.Datacenter{
+				InventoryPath: r.datacenterPath,
 				Base: model.Base{
 					ID: u.Obj.Value,
 				},

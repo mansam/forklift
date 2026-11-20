@@ -1,6 +1,7 @@
 package vsphere_test
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"net"
@@ -14,6 +15,9 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/vmware/govmomi"
+	"github.com/vmware/govmomi/find"
+	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/simulator"
 	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/types"
@@ -22,11 +26,13 @@ import (
 
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
 	"github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1/ref"
+	"github.com/kubev2v/forklift/pkg/controller/copyappliancetemplate"
 	vsphereCollector "github.com/kubev2v/forklift/pkg/controller/provider/container/vsphere"
 	vspheremodel "github.com/kubev2v/forklift/pkg/controller/provider/model/vsphere"
 	providerweb "github.com/kubev2v/forklift/pkg/controller/provider/web"
 	"github.com/kubev2v/forklift/pkg/controller/provider/web/base"
 	vsphereweb "github.com/kubev2v/forklift/pkg/controller/provider/web/vsphere"
+	templatevsphere "github.com/kubev2v/forklift/pkg/copyappliancetemplate/vsphere"
 	libcontainer "github.com/kubev2v/forklift/pkg/lib/inventory/container"
 	libmodel "github.com/kubev2v/forklift/pkg/lib/inventory/model"
 )
@@ -104,16 +110,30 @@ func scopedCollector(t *testing.T, server *simulator.Server, settings map[string
 	return vsphereCollector.New(db, provider, secret), provider
 }
 
-// TestScopedInventoryVMRefs asserts the datacenter scope at the seam plan
-// validation resolves references through: the provider's inventory REST
-// client. A VM reference inside the scoped datacenter resolves by ID and by
-// name; a reference to a VM in the other datacenter is not found either way.
-func TestScopedInventoryVMRefs(t *testing.T) {
+// TestScopedProviderInventory exercises VM lookup and template import through the provider inventory.
+func TestScopedProviderInventory(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	sim, server := scopedVCenter(t)
+	gc, err := govmomi.NewClient(t.Context(), server.URL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vc, err := templatevsphere.NewClient(gc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = vc.Close(t.Context()) }()
+	root, err := find.NewFinder(gc.Client).Folder(t.Context(), "/DC0/vm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder, err := root.CreateFolder(t.Context(), "Appliances")
+	if err != nil {
+		t.Fatal(err)
+	}
 	collector, provider := scopedCollector(t, server, map[string]string{api.Datacenter: "DC0"})
 	container := libcontainer.New()
-	err := container.Add(collector)
+	err = container.Add(collector)
 	if err != nil {
 		t.Fatalf("add the collector to the container: %v", err)
 	}
@@ -149,6 +169,70 @@ func TestScopedInventoryVMRefs(t *testing.T) {
 	dc0VM := simulatorVM(t, sim, "DC0")
 	dc1VM := simulatorVM(t, sim, "DC1")
 
+	t.Run("template import uses the selected inventory objects", func(t *testing.T) {
+		spec := api.CopyApplianceTemplateSpec{Datastore: "/DC0/datastore/LocalDS_0", Network: "/DC0/network/VM Network"}
+		builder := copyappliancetemplate.PlacementBuilder{Inventory: client, Client: gc.Client}
+		placement, err := builder.Build(t.Context(), spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if placement.FolderPath != "/DC0/vm" || placement.Network.Type != "Network" {
+			t.Fatalf("unexpected import placement: %+v", placement)
+		}
+		host := sim.Map().Get(placement.Host).(*simulator.HostSystem)
+		if parent := simulatorParent(sim, &placement.Pool); parent == nil || *parent != *host.Parent {
+			t.Fatalf("host %s and root pool %s belong to different compute resources", placement.Host, placement.Pool)
+		}
+		disk := filepath.Join(t.TempDir(), "appliance.vmdk")
+		header := make([]byte, 512)
+		binary.LittleEndian.PutUint32(header[:4], 0x564d444b)
+		binary.LittleEndian.PutUint32(header[8:12], 1<<16)
+		binary.LittleEndian.PutUint64(header[12:20], 2048)
+		if err = os.WriteFile(disk, header, 0600); err != nil {
+			t.Fatal(err)
+		}
+		imported, err := vc.ImportOVF(t.Context(), templatevsphere.ImportOptions{
+			Name: "test-appliance", VMDKPath: disk, Placement: placement,
+			TemplateDiskHash: "disk", TemplateConfigHash: "config",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		found, err := vc.FindVM(t.Context(), placement.FolderPath, imported.Name, true)
+		if err != nil || found.Moref != imported.Moref {
+			t.Fatalf("lookup of imported template: %+v, %v", found, err)
+		}
+		var props mo.VirtualMachine
+		if err = imported.VM.Properties(t.Context(), imported.VM.Reference(), []string{"config.template", "parent", "datastore", "network"}, &props); err != nil {
+			t.Fatal(err)
+		}
+		if props.Config == nil || !props.Config.Template || props.Parent == nil || *props.Parent != placement.Folder {
+			t.Fatal("imported object is not a template in the selected VM folder")
+		}
+		if len(props.Datastore) != 1 || props.Datastore[0] != placement.Datastore || len(props.Network) != 1 || props.Network[0] != placement.Network {
+			t.Fatalf("import used datastore %v, network %v; placement %+v", props.Datastore, props.Network, placement)
+		}
+		spec.Folder = "/DC0/vm/Appliances"
+		var networks []vsphereweb.Network
+		if err = client.List(&networks, base.Param{Key: vsphereweb.DetailParam, Value: "all"}); err != nil {
+			t.Fatal(err)
+		}
+		for _, network := range networks {
+			if network.Variant == vspheremodel.NetDvPortGroup && strings.Contains(network.Name, "DVPG") {
+				spec.Network = network.Path
+				break
+			}
+		}
+		placement, err = builder.Build(t.Context(), spec)
+		if err != nil || placement.Folder != folder.Reference() || placement.Network.Type != "DistributedVirtualPortgroup" {
+			t.Fatalf("explicit VM folder and distributed port group: %+v, %v", placement, err)
+		}
+		spec.Network = "/DC1/network/VM Network"
+		if _, err = builder.Build(t.Context(), spec); err == nil {
+			t.Fatal("accepted a network outside the provider inventory")
+		}
+	})
+
 	t.Run("a VM inside the scoped datacenter resolves", func(t *testing.T) {
 		_, err = client.VM(&ref.Ref{ID: dc0VM.Self.Value})
 		if err != nil {
@@ -165,6 +249,36 @@ func TestScopedInventoryVMRefs(t *testing.T) {
 		expectNotFound(t, err)
 		_, err = client.VM(&ref.Ref{Name: dc1VM.Name})
 		expectNotFound(t, err)
+	})
+
+	t.Run("template import rejects hosts in maintenance mode", func(t *testing.T) {
+		var hosts []vsphereweb.Host
+		err := client.List(&hosts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hosts) == 0 {
+			t.Fatal("provider inventory has no hosts")
+		}
+		for _, h := range hosts {
+			host := object.NewHostSystem(gc.Client, types.ManagedObjectReference{Type: "HostSystem", Value: h.ID})
+			task, err := host.EnterMaintenanceMode(t.Context(), 0, false, nil)
+			if err != nil {
+				t.Fatalf("put host %s in maintenance mode: %v", h.ID, err)
+			}
+			err = task.Wait(t.Context())
+			if err != nil {
+				t.Fatalf("wait for host %s to enter maintenance mode: %v", h.ID, err)
+			}
+		}
+		builder := copyappliancetemplate.PlacementBuilder{Inventory: client, Client: gc.Client}
+		_, err = builder.Build(t.Context(), api.CopyApplianceTemplateSpec{
+			Datastore: "/DC0/datastore/LocalDS_0",
+			Network:   "/DC0/network/VM Network",
+		})
+		if err == nil || !strings.Contains(err.Error(), "No available import host") {
+			t.Fatalf("expected no available import host, got %v", err)
+		}
 	})
 }
 

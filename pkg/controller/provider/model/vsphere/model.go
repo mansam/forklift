@@ -138,6 +138,8 @@ type Datacenter struct {
 	Networks   Ref `sql:""`
 	Datastores Ref `sql:""`
 	Vms        Ref `sql:""`
+
+	InventoryPath string `sql:"d0"`
 }
 
 type Cluster struct {

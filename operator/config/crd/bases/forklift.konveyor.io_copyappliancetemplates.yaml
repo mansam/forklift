@@ -86,13 +86,16 @@ spec:
                   Defaults to the controller COPY_APPLIANCE_TEMPLATE_BUILDER_IMAGE setting when empty.
                 type: string
               datastore:
-                description: Target vCenter datastore.
+                description: Canonical inventory path of the target datastore.
+                pattern: ^/[^/].*
                 type: string
               folder:
-                description: vCenter folder path (e.g. /Datacenter/vm).
+                description: Canonical VM folder path. Defaults to the provider's
+                  VM root folder.
                 type: string
               network:
-                description: Port group for OVF network mapping.
+                description: Canonical inventory path of the appliance port group.
+                pattern: ^/[^/].*
                 type: string
               nodeSelector:
                 additionalProperties:
@@ -201,12 +204,9 @@ spec:
                 type: object
                 x-kubernetes-map-type: atomic
             required:
-            - baseDisk
             - datastore
-            - folder
             - network
             - provider
-            - templateName
             type: object
           status:
             description: CopyApplianceTemplateStatus defines the observed state of

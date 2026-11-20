@@ -19,13 +19,11 @@ import (
 
 // ImportOptions configures OVF import into vCenter.
 type ImportOptions struct {
-	FolderPath string
-	Datastore  string
-	Network    string
-	Name       string
-	VMDKPath   string
-	CPUs       int32
-	MemoryMiB  int32
+	Placement
+	Name      string
+	VMDKPath  string
+	CPUs      int32
+	MemoryMiB int32
 	// Template hashes and BaseContainerImage are stamped on the imported VM
 	// before it is marked as a template (vCenter rejects some reconfigure ops on templates).
 	TemplateDiskHash   string
@@ -56,7 +54,7 @@ func (c *Client) ImportOVF(ctx context.Context, opts ImportOptions) (*VMRef, err
 		"vmdk", opts.VMDKPath,
 		"streamSize", streamSize,
 		"capacity", diskCapacity,
-		"folder", opts.FolderPath,
+		"folder", opts.Folder,
 		"datastore", opts.Datastore,
 		"network", opts.Network,
 		"cpus", opts.CPUs,
@@ -64,7 +62,7 @@ func (c *Client) ImportOVF(ctx context.Context, opts ImportOptions) (*VMRef, err
 	)
 	descriptor, err := templateovf.Descriptor(templateovf.DescriptorOptions{
 		Name:         opts.Name,
-		Network:      opts.Network,
+		Network:      "appliance",
 		CPUs:         opts.CPUs,
 		MemoryMiB:    opts.MemoryMiB,
 		StreamSize:   streamSize,
@@ -76,42 +74,21 @@ func (c *Client) ImportOVF(ctx context.Context, opts ImportOptions) (*VMRef, err
 		return nil, err
 	}
 
-	folder, err := c.findFolder(ctx, opts.FolderPath)
-	if err != nil {
-		return nil, err
-	}
-	datastore, err := c.Finder.Datastore(ctx, opts.Datastore)
-	if err != nil {
-		return nil, err
-	}
-	pool, err := c.findResourcePool(ctx, opts.FolderPath)
-	if err != nil {
-		return nil, err
-	}
-	var net object.NetworkReference
-	if opts.Network != "" {
-		net, err = c.Finder.Network(ctx, opts.Network)
-		if err != nil {
-			return nil, err
-		}
-	}
-
+	folder := object.NewFolder(c.Client.Client, opts.Folder)
+	pool := object.NewResourcePool(c.Client.Client, opts.Pool)
+	host := object.NewHostSystem(c.Client.Client, opts.Host)
 	params := &types.OvfCreateImportSpecParams{
 		EntityName:       opts.Name,
 		DiskProvisioning: string(types.OvfCreateImportSpecParamsDiskProvisioningTypeThin),
-	}
-	if opts.Network != "" {
-		params.NetworkMapping = []types.OvfNetworkMapping{{
-			Name:    opts.Network,
-			Network: net.Reference(),
-		}}
+		HostSystem:       &opts.Host,
+		NetworkMapping:   []types.OvfNetworkMapping{{Name: "appliance", Network: opts.Network}},
 	}
 
 	req := types.CreateImportSpec{
 		This:          *c.Client.ServiceContent.OvfManager,
 		OvfDescriptor: descriptor,
-		ResourcePool:  pool.Reference(),
-		Datastore:     datastore.Reference(),
+		ResourcePool:  opts.Pool,
+		Datastore:     opts.Datastore,
 		Cisp:          params,
 	}
 	log.V(1).Info("Creating import spec")
@@ -124,14 +101,7 @@ func (c *Client) ImportOVF(ctx context.Context, opts ImportOptions) (*VMRef, err
 	}
 	log.V(1).Info("Import spec ready", "fileItems", len(res.Returnval.FileItem))
 
-	host, err := c.findImportHost(ctx, datastore, net)
-	if err != nil {
-		return nil, err
-	}
-	log.V(1).Info("Starting NFC lease",
-		"host", hostDisplayName(ctx, host),
-		"moref", host.Reference().Value,
-	)
+	log.V(1).Info("Starting NFC lease", "host", opts.Host)
 	lease, err := pool.ImportVApp(ctx, res.Returnval.ImportSpec, folder, host)
 	if err != nil {
 		return nil, err
@@ -175,11 +145,7 @@ func (c *Client) ImportOVF(ctx context.Context, opts ImportOptions) (*VMRef, err
 		return nil, err
 	}
 
-	log.V(1).Info("Locating imported object", "name", opts.Name, "folder", opts.FolderPath)
-	vmRef, err := c.FindVM(ctx, opts.FolderPath, opts.Name, false)
-	if err != nil {
-		return nil, err
-	}
+	vmRef := &VMRef{Name: opts.Name, Moref: info.Entity.Value, VM: object.NewVirtualMachine(c.Client.Client, info.Entity)}
 	log.V(1).Info("Located imported object", "name", vmRef.Name, "moref", vmRef.Moref)
 	// rhel-guest-image is built for BIOS boot; forcing EFI here leaves the guest
 	// with no EFI boot loader and clones land in the Boot Manager.
@@ -189,6 +155,7 @@ func (c *Client) ImportOVF(ctx context.Context, opts ImportOptions) (*VMRef, err
 	if opts.TemplateDiskHash != "" || opts.TemplateConfigHash != "" {
 		log.V(1).Info("Stamping template metadata before mark-as-template", "moref", vmRef.Moref)
 		stamp := map[string]string{
+			PlacementAnnotation:  opts.DiskAndNetwork(),
 			ImportedAtAnnotation: time.Now().UTC().Format(time.RFC3339),
 		}
 		if opts.TemplateDiskHash != "" {
@@ -208,12 +175,8 @@ func (c *Client) ImportOVF(ctx context.Context, opts ImportOptions) (*VMRef, err
 	if err = vmRef.VM.MarkAsTemplate(ctx); err != nil {
 		return nil, fmt.Errorf("mark %s as template: %w", vmRef.Moref, err)
 	}
-	ref, err := c.FindVM(ctx, opts.FolderPath, opts.Name, true)
-	if err != nil {
-		return nil, err
-	}
-	log.Info("Template ready", "name", opts.Name, "moref", ref.Moref)
-	return ref, nil
+	log.Info("Template ready", "name", opts.Name, "moref", vmRef.Moref)
+	return vmRef, nil
 }
 
 func uploadLeaseFile(ctx context.Context, c *Client, item nfc.FileItem, f io.Reader, size int64) error {

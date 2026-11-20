@@ -32,6 +32,11 @@ func (r *Resolver) Path(resource interface{}, id string) (path string, err error
 		r.ID = id
 		r.Link(provider)
 		path = r.SelfLink
+	case *ResourcePool:
+		r := ResourcePool{}
+		r.ID = id
+		r.Link(provider)
+		path = r.SelfLink
 	case *Datacenter:
 		r := Datacenter{}
 		r.ID = id

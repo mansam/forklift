@@ -6,6 +6,8 @@ import (
 	"os"
 	"time"
 
+	"github.com/vmware/govmomi/vim25/types"
+
 	"github.com/kubev2v/forklift/pkg/copyappliancetemplate/version"
 	templatevsphere "github.com/kubev2v/forklift/pkg/copyappliancetemplate/vsphere"
 	"github.com/kubev2v/forklift/pkg/lib/logging"
@@ -46,9 +48,13 @@ func run(ctx context.Context) error {
 	defer func() { _ = client.Close(ctx) }()
 
 	opts := templatevsphere.ImportOptions{
-		FolderPath:         settings.Lookup(settings.CopyApplianceFolder, ""),
-		Datastore:          settings.Lookup(settings.CopyApplianceDatastore, ""),
-		Network:            settings.Lookup(settings.CopyApplianceNetwork, settings.DefaultCopyApplianceNetwork),
+		Placement: templatevsphere.Placement{
+			Folder:    types.ManagedObjectReference{Type: "Folder", Value: os.Getenv(settings.CopyApplianceTemplateFolderID)},
+			Datastore: types.ManagedObjectReference{Type: "Datastore", Value: os.Getenv(settings.CopyApplianceTemplateDatastoreID)},
+			Network:   types.ManagedObjectReference{Type: os.Getenv(settings.CopyApplianceTemplateNetworkType), Value: os.Getenv(settings.CopyApplianceTemplateNetworkID)},
+			Host:      types.ManagedObjectReference{Type: "HostSystem", Value: os.Getenv(settings.CopyApplianceTemplateHostID)},
+			Pool:      types.ManagedObjectReference{Type: "ResourcePool", Value: os.Getenv(settings.CopyApplianceTemplateResourcePoolID)},
+		},
 		Name:               os.Getenv(settings.CopyApplianceTemplateName),
 		VMDKPath:           settings.Lookup(settings.CopyApplianceTemplateVMDKPath, settings.DefaultBuildPodVMDKPath),
 		CPUs:               int32(settings.LookupInt(settings.CopyApplianceTemplateBuildPodCPUs, int(version.DefaultCPU))),
@@ -57,7 +63,6 @@ func run(ctx context.Context) error {
 		TemplateConfigHash: os.Getenv(settings.CopyApplianceTemplateConfigHash),
 		BaseContainerImage: os.Getenv(settings.CopyApplianceTemplateBaseContainerImage),
 	}
-	_ = client.DestroyIfExists(ctx, opts.FolderPath, opts.Name)
 	ref, err := client.ImportOVF(ctx, opts)
 	if err != nil {
 		return err

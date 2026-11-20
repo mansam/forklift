@@ -60,6 +60,10 @@ type PathBuilder struct {
 
 // Determine object path.
 func (r *PathBuilder) Path(m model.Model) (path string) {
+	// A scoped collector does not collect the datacenter's parent folders.
+	if dc, ok := m.(*model.Datacenter); ok && dc.InventoryPath != "" {
+		return dc.InventoryPath
+	}
 	var err error
 	if r.cache == nil {
 		r.cache = map[model.Ref]*model.Base{}
@@ -97,6 +101,9 @@ Walk:
 					return
 				}
 				b = &m.Base
+				if m.InventoryPath != "" {
+					b = &model.Base{Name: strings.TrimPrefix(m.InventoryPath, "/")}
+				}
 				r.cache[parent] = b
 			}
 			parts = append(parts, b.Name)

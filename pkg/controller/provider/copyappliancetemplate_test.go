@@ -97,8 +97,8 @@ func TestCopyApplianceTemplateSyncPreservesFieldsTheProviderDoesNotOwn(t *testin
 	if spec.Resources.CPU != 4 || spec.Resources.MemoryMiB != 8192 {
 		t.Errorf("Resources = %+v", spec.Resources)
 	}
-	if spec.Datastore != "ds1" || spec.Folder != "/DC0/vm" || spec.Network != "VM Network" {
-		t.Errorf("placement = (%q, %q, %q), want the provider's settings",
+	if spec.Datastore != "the-old-datastore" || spec.Folder != "" || spec.Network != "" {
+		t.Errorf("placement = (%q, %q, %q), want the template's selections",
 			spec.Datastore, spec.Folder, spec.Network)
 	}
 	if spec.BuilderImage != "builder:latest" {
@@ -210,18 +210,6 @@ func TestCopyApplianceTemplateSyncWaitsForTheProvider(t *testing.T) {
 		{
 			name:     "no base disk image is configured",
 			settings: func() { Settings.BaseDiskContainerImage = "" },
-		},
-		{
-			name:     "no datastore is set",
-			provider: func(p *api.Provider) { delete(p.Spec.Settings, api.CopyApplianceDatastore) },
-		},
-		{
-			name:     "no folder is set",
-			provider: func(p *api.Provider) { delete(p.Spec.Settings, api.CopyApplianceFolder) },
-		},
-		{
-			name:     "no network is set",
-			provider: func(p *api.Provider) { delete(p.Spec.Settings, api.CopyApplianceNetwork) },
 		},
 	}
 	for _, tt := range tests {
