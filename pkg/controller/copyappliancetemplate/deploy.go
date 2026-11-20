@@ -17,21 +17,41 @@ import (
 	libvsphere "github.com/kubev2v/forklift/pkg/lib/vsphere"
 )
 
+// PrepareDeployment resets the stage for a new generation or resumes verification of a legacy template.
+func (r *Reconciler) PrepareDeployment(cat *api.CopyApplianceTemplate) {
+	cat.Status.DeleteCondition(checkCondition)
+	if cat.Status.ObservedGeneration < cat.Generation {
+		cat.Status.Stage = api.StageEnsureTemplate
+		return
+	}
+	if cat.Status.Phase == api.CopyApplianceTemplatePhaseSucceeded || cat.Status.Stage == api.StageTemplateFinished {
+		cat.Status.Stage = api.StageVerifyAppliance
+	}
+}
+
 // Deploy reconciles one deployment stage using dependencies resolved by Validate.
 func (r *Reconciler) Deploy(ctx context.Context, cat *api.CopyApplianceTemplate) error {
-	switch cat.Status.Phase {
-	case api.CopyApplianceTemplatePhaseSucceeded, api.CopyApplianceTemplatePhaseFailed:
-		cat.Status.Stage = api.StageEnsureTemplate
-		cat.Status.CompletionTime = nil
-	}
 	cat.Status.Phase = api.CopyApplianceTemplatePhaseRunning
-	cat.Status.Template.DiskHash = version.DiskHash(cat.Spec, cat.Status.Referenced.SSHPublicKey)
-	cat.Status.Template.ConfigHash = version.ConfigHash(cat.Spec)
-	cat.Status.Template.BaseContainerImage = cat.Spec.BaseDisk.ContainerImage
+	cat.Status.CompletionTime = nil
+	if cat.Namespace != cat.Status.Referenced.Provider.Namespace {
+		r.fail(cat, liberr.New("Verification requires the copy appliance template and provider to be in the same namespace because the appliance mounts the provider's private secret."))
+		return nil
+	}
 
 	switch cat.Status.Stage {
 	case "", api.StageEnsurePrerequisites, api.StageEnsureTemplate:
 		cat.Status.Stage = api.StageEnsureTemplate
+		wait, err := r.CleanupCheck(ctx, cat)
+		if err != nil {
+			return err
+		}
+		if wait > 0 {
+			cat.Status.Message = "Waiting for the previous check appliance to be removed."
+			return nil
+		}
+		cat.Status.Template.DiskHash = version.DiskHash(cat.Spec, cat.Status.Referenced.SSHPublicKey)
+		cat.Status.Template.ConfigHash = version.ConfigHash(cat.Spec)
+		cat.Status.Template.BaseContainerImage = cat.Spec.BaseDisk.ContainerImage
 		cat.Status.Message = "Ensuring template prerequisites and reuse."
 		vc, err := connectProvider(ctx, cat.Status.Referenced.Provider, cat.Status.Referenced.Credentials)
 		if err != nil {
@@ -54,7 +74,17 @@ func (r *Reconciler) Deploy(ctx context.Context, cat *api.CopyApplianceTemplate)
 		if err != nil {
 			r.fail(cat, err)
 		}
-	case api.StageTemplateFinished:
+	case api.StageVerifyAppliance:
+		passed, err := r.Verify(ctx, cat)
+		if err != nil {
+			r.Log.Error(err, "Could not reconcile the check appliance.")
+			cat.Status.Message = fmt.Sprintf("Could not reconcile the check appliance: %s", err)
+			return nil
+		}
+		if !passed {
+			return nil
+		}
+		cat.Status.Stage = api.StageTemplateFinished
 		cat.Status.Phase = api.CopyApplianceTemplatePhaseSucceeded
 		now := meta.Now()
 		cat.Status.CompletionTime = &now
@@ -75,10 +105,6 @@ func (r *Reconciler) Deploy(ctx context.Context, cat *api.CopyApplianceTemplate)
 func (r *Reconciler) ResolvePhaseConditions(cat *api.CopyApplianceTemplate) {
 	if !cat.Status.HasBlockerCondition() || cat.Status.HasCondition(api.CopyApplianceTemplateFailed) {
 		return
-	}
-	switch cat.Status.Phase {
-	case api.CopyApplianceTemplatePhaseSucceeded, api.CopyApplianceTemplatePhaseFailed:
-		cat.Status.Stage = api.StageEnsureTemplate
 	}
 	cat.Status.Phase = api.CopyApplianceTemplatePhasePending
 	cat.Status.CompletionTime = nil
@@ -114,7 +140,7 @@ func (r *Reconciler) EnsureTemplate(ctx context.Context, cat *api.CopyApplianceT
 				Category: libcnd.Advisory,
 				Message:  cat.Status.Message,
 			})
-			cat.Status.Stage = api.StageTemplateFinished
+			cat.Status.Stage = api.StageVerifyAppliance
 			return
 		}
 	}
@@ -193,7 +219,7 @@ func (r *Reconciler) BuildAndUpload(ctx context.Context, cat *api.CopyApplianceT
 	now := meta.Now()
 	cat.Status.Template.ImportedAt = &now
 	cat.Status.Template.Moref = ref.Moref
-	cat.Status.Stage = api.StageTemplateFinished
+	cat.Status.Stage = api.StageVerifyAppliance
 	cat.Status.Message = "Template uploaded."
 	return
 }

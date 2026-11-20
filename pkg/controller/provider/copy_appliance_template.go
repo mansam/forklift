@@ -11,239 +11,42 @@ import (
 	"fmt"
 	"math/big"
 	"reflect"
-	"slices"
 	"time"
 
-	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
-	"github.com/kubev2v/forklift/pkg/controller/copyappliance"
-	libcnd "github.com/kubev2v/forklift/pkg/lib/condition"
-	liberr "github.com/kubev2v/forklift/pkg/lib/error"
-	"github.com/kubev2v/forklift/pkg/lib/logging"
-	"github.com/kubev2v/forklift/pkg/nbd-container/announce"
 	v1 "k8s.io/api/core/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	k8sutil "sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
+	liberr "github.com/kubev2v/forklift/pkg/lib/error"
+	"github.com/kubev2v/forklift/pkg/nbd-container/announce"
 )
 
-// copyApplianceCheckDeadline is how long an appliance has to come up before the check
-// gives up on it. Generous: a clone, a boot, a login and a container pull.
-const copyApplianceCheckDeadline = 30 * time.Minute
-
-// applianceCheck proves, once per provider, that a copy appliance can be
-// deployed from the provider's copy appliance template — the clone, the boot, the
-// guest network, the login, the orchestrator install and the export endpoint —
-// so that a migration is not the first thing to find out that it cannot.
-//
-// The verdict is recorded on CopyApplianceChecked and the provider is held
-// on CopyApplianceCheckNotReady until that verdict is a pass. Persisting the
-// conditions is the caller's Reconcile. Built for a single pass and discarded.
-type applianceCheck struct {
-	client     client.Client
-	appliances copyappliance.Ensurer
-	provider   *api.Provider
-	// build returns the appliance to deploy. A field because the real one reads
-	// the provider's inventory service over the network, which a unit test
-	// cannot do.
-	build func(*api.Provider, *api.CopyApplianceTemplate) (*api.CopyAppliance, error)
-}
-
-func newApplianceCheck(client client.Client, provider *api.Provider) *applianceCheck {
-	return &applianceCheck{
-		client: client,
-		appliances: copyappliance.Ensurer{
-			Client: client,
-			Log:    logging.WithName("provider|appliance-check"),
-		},
-		provider: provider,
-		build: func(provider *api.Provider, copyApplianceTemplate *api.CopyApplianceTemplate) (*api.CopyAppliance, error) {
-			builder, err := copyappliance.NewBuilder(provider)
-			if err != nil {
-				return nil, liberr.Wrap(err)
-			}
-			return builder.Check(copyApplianceTemplate)
-		},
-	}
-}
-
-// Run advances the check by one step. Errors are reported to the user as a
-// blocking condition before they are returned, so the caller is free to log the
-// error rather than propagate it.
-func (c *applianceCheck) Run(ctx context.Context) (err error) {
-	if c.provider.DeletionTimestamp != nil || !inventoryReady(c.provider) {
-		return
-	}
-
-	copyApplianceTemplate := &api.CopyApplianceTemplate{}
-	key := client.ObjectKey{
-		Namespace: c.provider.Namespace,
-		Name:      c.provider.CopyApplianceTemplateName(),
-	}
-	err = c.client.Get(ctx, key, copyApplianceTemplate)
-	if k8serr.IsNotFound(err) {
-		// The template is created explicitly by the console or the API. Until
-		// there is one there is nothing to check and nothing to hold up.
-		err = nil
-		return
-	}
-	if err != nil {
-		c.block(CopyApplianceCheckPending,
-			fmt.Sprintf("Could not read the copy appliance template: %s.", err))
-		err = liberr.Wrap(err, "template", key.Name)
-		return
-	}
-	if copyApplianceTemplate.Status.Phase != api.CopyApplianceTemplatePhaseSucceeded ||
-		copyApplianceTemplate.Status.Template.Moref == "" {
-		c.block(CopyApplianceCheckPending, "Waiting for the copy appliance template.")
-		return
-	}
-
-	// Items the verdict is keyed on: rebuild the template or change the image
-	// and the last verdict says nothing about what is there now.
-	items := []string{
-		copyApplianceTemplate.Status.Template.Moref,
-		copyApplianceTemplate.Status.Template.DiskHash,
-		copyApplianceTemplate.Status.Template.ConfigHash,
-		Settings.ContainerImage,
-	}
-	describe := fmt.Sprintf("template %s (disk %s, config %s), appliance image %s",
-		items[0], items[1], items[2], items[3])
-
-	appliance, err := c.appliances.Find(ctx,
-		c.provider.Namespace,
-		c.appliances.Labeler.CheckLabels(c.provider),
-		true)
-	if err != nil {
-		c.block(CopyApplianceCheckPending,
-			fmt.Sprintf("Could not read the check appliance: %s.", err))
-		return
-	}
-
-	// A verdict already reached for these inputs stands, and the appliance it
-	// was reached with has served its purpose.
-	if recorded := c.provider.Status.FindCondition(CopyApplianceChecked); recorded != nil && slices.Equal(recorded.Items, items) {
-		if recorded.Reason != CopyApplianceCheckPassed {
-			c.block(CopyApplianceCheckFailed, recorded.Message)
-		}
-		return c.teardown(ctx, appliance)
-	}
-	c.provider.Status.DeleteCondition(CopyApplianceChecked)
-
-	switch {
-	case appliance == nil:
-		err = c.deploy(ctx, copyApplianceTemplate)
-	case copyappliance.IsDeployReady(appliance) ||
-		// Check appliances have no AttachDisks, so deploy ends at Released.
-		appliance.Status.Phase == api.PhaseReleased &&
-			appliance.Status.HasCondition(libcnd.Ready):
-		c.pass(items, describe)
-		err = c.teardown(ctx, appliance)
-	case appliance.Status.Phase == api.PhaseDeployFailed:
-		c.fail(items, describe, copyappliance.FailureReason(appliance))
-		err = c.teardown(ctx, appliance)
-	case time.Since(appliance.CreationTimestamp.Time) > copyApplianceCheckDeadline:
-		c.fail(items, describe, fmt.Sprintf(
-			"the appliance did not come up within %s", copyApplianceCheckDeadline))
-		err = c.teardown(ctx, appliance)
-	default:
-		c.block(CopyApplianceCheckPending,
-			fmt.Sprintf("Check running (%s).", appliance.Status.Phase))
-	}
-	return
-}
-
-// deploy creates the check appliance the same way a migration does (via the
-// ensurer) and blocks the provider while it comes up.
-func (c *applianceCheck) deploy(ctx context.Context, copyApplianceTemplate *api.CopyApplianceTemplate) (err error) {
-	defer func() {
-		if err != nil {
-			c.block(CopyApplianceCheckFailed,
-				fmt.Sprintf("Could not deploy the check appliance: %s.", err))
-		}
-	}()
-
-	appliance, err := c.build(c.provider, copyApplianceTemplate)
+// DeleteLegacyChecks removes diskless checks owned by the Provider rather than a CAT.
+func (r *Reconciler) DeleteLegacyChecks(ctx context.Context, provider *api.Provider) error {
+	list := &api.CopyApplianceList{}
+	err := r.List(ctx, list, client.InNamespace(provider.Namespace), client.MatchingLabels{
+		api.LabelApp: api.AppForklift, api.LabelSubapp: api.SubappCheck, api.LabelProvider: string(provider.UID),
+	})
 	if err != nil {
 		return liberr.Wrap(err)
 	}
-	// Owned by the provider, so deleting the provider takes the appliance with
-	// it even if the check never settles.
-	if err = k8sutil.SetControllerReference(c.provider, appliance, c.client.Scheme()); err != nil {
-		return liberr.Wrap(err)
-	}
-	if _, err = c.appliances.Appliance(ctx, appliance); err != nil {
-		return err
-	}
-	c.block(CopyApplianceCheckPending, "Copy appliance check started.")
-	return
-}
-
-// teardown deletes the check appliance, if there is one still to delete. The
-// check is a one-off: once the verdict is recorded the appliance has no further
-// purpose, and it holds a vCenter VM open until it goes.
-func (c *applianceCheck) teardown(ctx context.Context, appliance *api.CopyAppliance) error {
-	if appliance == nil || appliance.DeletionTimestamp != nil {
-		return nil
-	}
-	err := c.client.Delete(ctx, appliance)
-	if k8serr.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return liberr.Wrap(err, "appliance", appliance.Name)
+	for i := range list.Items {
+		probe := &list.Items[i]
+		owner := meta.GetControllerOfNoCopy(probe)
+		if owner == nil || owner.UID != provider.UID || owner.Name != provider.Name ||
+			owner.Kind != "Provider" || owner.APIVersion != api.SchemeGroupVersion.String() ||
+			probe.Labels[api.LabelMigration] != "" || len(probe.Spec.AttachDisks) != 0 || !probe.DeletionTimestamp.IsZero() {
+			continue
+		}
+		err = r.Delete(ctx, probe, client.Preconditions{UID: &probe.UID})
+		if err != nil && !k8serr.IsNotFound(err) {
+			return liberr.Wrap(err)
+		}
 	}
 	return nil
-}
-
-// block records that the provider may not be used until the appliance has been
-// shown to work. Deliberately not durable: updateContainer and the template
-// sync both bail on a blocker and both run before the check, so a blocker that
-// survived staging would stop the inventory updating and stop the template
-// being rebuilt to fix the very failure it records.
-func (c *applianceCheck) block(reason, message string) {
-	c.provider.Status.SetCondition(libcnd.Condition{
-		Type:     CopyApplianceCheckNotReady,
-		Status:   True,
-		Reason:   reason,
-		Category: Critical,
-		Message:  message,
-	})
-}
-
-// pass records that the check succeeded. Durable so it survives staging;
-// Advisory so it never blocks a pass.
-func (c *applianceCheck) pass(items []string, describe string) {
-	c.provider.Status.SetCondition(libcnd.Condition{
-		Type:     CopyApplianceChecked,
-		Status:   True,
-		Reason:   CopyApplianceCheckPassed,
-		Category: Advisory,
-		Durable:  true,
-		Items:    items,
-		Message:  fmt.Sprintf("Copy appliance check passed: %s.", describe),
-	})
-}
-
-// fail records the failure and blocks on it together so the two cannot drift.
-func (c *applianceCheck) fail(items []string, describe, reason string) {
-	message := fmt.Sprintf("Copy appliance check failed: %s (%s).", reason, describe)
-	c.provider.Status.SetCondition(
-		libcnd.Condition{
-			Type:     CopyApplianceChecked,
-			Status:   True,
-			Reason:   CopyApplianceCheckFailed,
-			Category: Advisory,
-			Durable:  true,
-			Items:    items,
-			Message:  message,
-		},
-		libcnd.Condition{
-			Type:     CopyApplianceCheckNotReady,
-			Status:   True,
-			Reason:   CopyApplianceCheckFailed,
-			Category: Critical,
-			Message:  message,
-		})
 }
 
 // copyApplianceTemplateSync keeps a provider's copy appliance template in step with the provider's

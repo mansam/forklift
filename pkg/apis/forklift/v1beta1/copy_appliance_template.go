@@ -12,6 +12,9 @@ const CopyApplianceTemplateFinalizer = "forklift/copy-appliance-template"
 // template name).
 const LabelCopyApplianceTemplate = "forklift.konveyor.io/copy-appliance-template"
 
+// LabelCopyApplianceTemplateUID identifies the template instance that owns a check appliance.
+const LabelCopyApplianceTemplateUID = "forklift.konveyor.io/copy-appliance-template-uid"
+
 // CopyApplianceTemplatePhase is the high-level lifecycle state of a CopyApplianceTemplate resource.
 type CopyApplianceTemplatePhase string
 
@@ -29,6 +32,7 @@ const (
 	StageEnsurePrerequisites CopyApplianceTemplateStage = "EnsurePrerequisites"
 	StageEnsureTemplate      CopyApplianceTemplateStage = "EnsureTemplate"
 	StageBuildAndUpload      CopyApplianceTemplateStage = "BuildAndUpload"
+	StageVerifyAppliance     CopyApplianceTemplateStage = "VerifyAppliance"
 	StageTemplateFinished    CopyApplianceTemplateStage = "Finished"
 )
 

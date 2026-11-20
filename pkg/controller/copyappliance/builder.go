@@ -4,6 +4,10 @@ import (
 	"fmt"
 	"path"
 
+	core "k8s.io/api/core/v1"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
 	"github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1/ref"
 	vspheremodel "github.com/kubev2v/forklift/pkg/controller/provider/model/vsphere"
@@ -11,12 +15,9 @@ import (
 	model "github.com/kubev2v/forklift/pkg/controller/provider/web/vsphere"
 	liberr "github.com/kubev2v/forklift/pkg/lib/error"
 	"github.com/kubev2v/forklift/pkg/settings"
-	core "k8s.io/api/core/v1"
-	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 )
 
-// Builder builds an uncreated CopyAppliance from aPowerOn:  !encrypted copy appliance template.
+// Builder constructs a CopyAppliance spec from a template and provider inventory.
 type Builder struct {
 	Provider  *api.Provider
 	Inventory web.Client
@@ -45,15 +46,26 @@ func (r *Builder) Appliance(copyApplianceTemplate *api.CopyApplianceTemplate, vm
 	return appliance, nil
 }
 
-// Check builds a CopyAppliance with no attached disks (provider readiness probe).
-func (r *Builder) Check(copyApplianceTemplate *api.CopyApplianceTemplate) (*api.CopyAppliance, error) {
-	appliance, err := r.build(copyApplianceTemplate)
+// Check builds a diskless CopyAppliance for template verification.
+func (r *Builder) Check(cat *api.CopyApplianceTemplate) (*api.CopyAppliance, error) {
+	appliance, err := r.build(cat)
 	if err != nil {
 		return nil, err
 	}
-	appliance.GenerateName = checkPrefix
-	appliance.Labels = r.Labeler.CheckLabels(r.Provider)
+	appliance.Name = CheckName(cat)
+	appliance.Namespace = cat.Namespace
+	appliance.Labels = map[string]string{
+		api.LabelApp:                      api.AppForklift,
+		api.LabelSubapp:                   api.SubappCheck,
+		api.LabelProvider:                 string(r.Provider.UID),
+		api.LabelCopyApplianceTemplateUID: string(cat.UID),
+	}
 	return appliance, nil
+}
+
+// CheckName returns the single check appliance name reserved for a template UID.
+func CheckName(cat *api.CopyApplianceTemplate) string {
+	return checkPrefix + string(cat.UID)
 }
 
 func (r *Builder) build(copyApplianceTemplate *api.CopyApplianceTemplate) (*api.CopyAppliance, error) {
@@ -68,9 +80,7 @@ func (r *Builder) build(copyApplianceTemplate *api.CopyApplianceTemplate) (*api.
 			"the copy appliance container image is not configured; set " +
 				settings.CopyApplianceContainerImage)
 	}
-	// The setup pod reads the image with no credential and no cluster-local
-	// resolution, so rejecting it here reports the misconfiguration on the
-	// provider rather than as a pod that failed part way through a deploy.
+	// The setup pod pulls the image without registry credentials or cluster-local DNS.
 	if !isPullSpec(Settings.ContainerImage) {
 		return nil, liberr.New(
 			"the copy appliance container image must be a fully qualified pull spec; set "+

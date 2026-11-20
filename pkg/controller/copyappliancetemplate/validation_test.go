@@ -63,7 +63,7 @@ var _ = Describe("CopyApplianceTemplate deployment", func() {
 				Folder:       "/dc/vm",
 				Resources:    api.CopyApplianceTemplateResources{CPU: 2, MemoryMiB: 4096},
 			},
-			Status: api.CopyApplianceTemplateStatus{Stage: api.StageTemplateFinished, ObservedGeneration: 1},
+			Status: api.CopyApplianceTemplateStatus{Stage: api.StageBuildAndUpload, ObservedGeneration: 2},
 		}
 		scheme := runtime.NewScheme()
 		Expect(core.AddToScheme(scheme)).To(Succeed())
@@ -101,6 +101,7 @@ var _ = Describe("CopyApplianceTemplate deployment", func() {
 	It("records missing fields and removes stale Ready on a spec change", func(ctx SpecContext) {
 		tpl.Spec.TemplateName, tpl.Spec.Folder = "", ""
 		tpl.Spec.Datastore, tpl.Spec.Network = "", ""
+		tpl.Status.ObservedGeneration = tpl.Generation - 1
 		tpl.Status.Phase = api.CopyApplianceTemplatePhaseSucceeded
 		tpl.Status.SetCondition(libcnd.Condition{Type: libcnd.Ready, Status: libcnd.True, Category: libcnd.Required})
 		cl := builder.WithObjects(tpl).Build()
@@ -154,8 +155,9 @@ var _ = Describe("CopyApplianceTemplate deployment", func() {
 
 		Expect(cl.Create(ctx, deps[missing])).To(Succeed())
 		_, status = pass(ctx, cl)
-		Expect(status.Phase).To(Equal(api.CopyApplianceTemplatePhaseSucceeded))
-		Expect(status.IsReady()).To(BeTrue())
+		Expect(status.Phase).To(Equal(api.CopyApplianceTemplatePhaseRunning))
+		Expect(status.IsReady()).To(BeFalse())
+		Expect(status.BuildPod).NotTo(BeNil())
 		Expect(status.HasBlockerCondition()).To(BeFalse())
 	},
 		Entry("provider", 0, validation.ProviderNotValid),
@@ -196,6 +198,7 @@ var _ = Describe("CopyApplianceTemplate deployment", func() {
 	})
 
 	DescribeTable("retries an API read error without persisting a validation condition", func(ctx SpecContext, dep int) {
+		tpl.Status.ObservedGeneration = tpl.Generation - 1
 		cl := builder.WithObjects(tpl).WithObjects(deps...).WithInterceptorFuncs(interceptor.Funcs{
 			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				if key == client.ObjectKeyFromObject(deps[dep]) {

@@ -215,6 +215,7 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 	// Begin staging conditions.
 	provider.Status.Phase = Staging
 	provider.Status.BeginStagingConditions()
+	provider.Status.DeleteCondition("CopyApplianceChecked", "CopyApplianceCheckNotReady")
 
 	defer func() {
 		// This must be called before updateProviderStatus to clean up unstaged conditions
@@ -292,11 +293,14 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 				r.Log.Error(err, "failed to ensure copyApplianceTemplate SSH keys for vSphere provider")
 				return
 			}
-			err = newCopyApplianceTemplateSync(r.Client, provider).Run(ctx)
-			if err != nil {
-				r.Log.Error(err, "failed to reconcile copy appliance template for vSphere provider")
-				return
+			syncErr := newCopyApplianceTemplateSync(r.Client, provider).Run(ctx)
+			if syncErr != nil {
+				r.Log.Error(syncErr, "failed to reconcile copy appliance template for vSphere provider")
 			}
+		}
+		legacyErr := r.DeleteLegacyChecks(ctx, provider)
+		if legacyErr != nil {
+			r.Log.Error(legacyErr, "failed to remove legacy copy appliance checks")
 		}
 	}
 
@@ -304,18 +308,6 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 	err = r.updateContainer(provider)
 	if err != nil {
 		return
-	}
-
-	// Prove the copy appliance works, before a migration finds out that it does
-	// not. This runs after updateContainer and the copy appliance template sync
-	// because it sets a blocking condition, and both of those bail on one. The
-	// error is logged rather than returned: returning it would skip
-	// updateProviderStatus, discarding the verdict the check just recorded.
-	if provider.Type() == api.VSphere && Settings.Features.CopyAppliance {
-		checkErr := newApplianceCheck(r.Client, provider).Run(ctx)
-		if checkErr != nil {
-			r.Log.Error(checkErr, "copyApplianceTemplate appliance check failed")
-		}
 	}
 
 	// Ready condition.

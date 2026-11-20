@@ -255,7 +255,6 @@ func (r *Reconciler) validateInventoryResult(cat *api.CopyApplianceTemplate, err
 	var issue placementIssue
 	switch {
 	case errors.As(err, &providerNotReady):
-		// Provider Ready also depends on the appliance check, which requires this template.
 		cat.Status.SetCondition(libcnd.Condition{
 			Type:     validation.ProviderNotReady,
 			Status:   libcnd.True,

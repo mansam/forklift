@@ -4,19 +4,26 @@ import (
 	"context"
 	"testing"
 
-	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
-	libcnd "github.com/kubev2v/forklift/pkg/lib/condition"
 	core "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
+	libcnd "github.com/kubev2v/forklift/pkg/lib/condition"
 )
 
 // withSyncSettings adds the template settings the sync writes. The placement
 // comes from the provider; these come from the ForkliftController.
 func withSyncSettings(t *testing.T) {
 	t.Helper()
-	withCopyApplianceTemplateSettings(t)
+	previous := *Settings
+	t.Cleanup(func() { *Settings = previous })
+	Settings.Features.CopyAppliance = true
+	Settings.BaseDiskContainerImage = "registry.example/rhel:9"
+	Settings.ContainerImage = "quay.io/example/appliance:latest"
 	Settings.TemplateCPU = 4
 	Settings.TemplateMemoryMiB = 8192
 	Settings.BuilderImage = "builder:latest"
@@ -25,11 +32,26 @@ func withSyncSettings(t *testing.T) {
 // syncProvider is a provider that has connected and built its inventory, which
 // is what the sync gates on.
 func syncProvider() *api.Provider {
-	provider := checkProvider()
+	provider := &api.Provider{
+		ObjectMeta: meta.ObjectMeta{Namespace: "forklift", Name: "vcenter", UID: "provider-uid"},
+		Spec:       api.ProviderSpec{Type: ptr.To(api.VSphere)},
+	}
 	provider.Status.SetCondition(
 		libcnd.Condition{Type: ConnectionTestSucceeded, Status: True, Category: Required},
 		libcnd.Condition{Type: InventoryCreated, Status: True, Category: Required})
 	return provider
+}
+
+func templateScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := core.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.SchemeBuilder.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	return scheme
 }
 
 // syncTemplate is a copy appliance template as someone else created it: the fields the
@@ -48,7 +70,7 @@ func syncTemplate() *api.CopyApplianceTemplate {
 func testCopyApplianceTemplateSync(t *testing.T, provider *api.Provider, objs ...client.Object) *copyApplianceTemplateSync {
 	t.Helper()
 	cl := fake.NewClientBuilder().
-		WithScheme(testCheckScheme(t)).
+		WithScheme(templateScheme(t)).
 		WithObjects(objs...).
 		WithStatusSubresource(&api.Provider{}, &api.CopyAppliance{}, &api.CopyApplianceTemplate{}).
 		Build()

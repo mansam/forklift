@@ -42,11 +42,6 @@ func applianceLabels() map[string]string {
 	return labeler.ApplianceLabels(testProvider(), testMigrationUID, testRef.ID)
 }
 
-func checkLabels() map[string]string {
-	labeler := Labeler{}
-	return labeler.CheckLabels(testProvider())
-}
-
 func TestFind(t *testing.T) {
 	t.Run("nothing matching", func(t *testing.T) {
 		e := testEnsurer(t)
@@ -88,18 +83,6 @@ func TestFind(t *testing.T) {
 		}
 	})
 
-	// A migration appliance and a provider's check appliance share every label
-	// but the subapp, and must never be taken for each other.
-	t.Run("the subapp keeps the kinds apart", func(t *testing.T) {
-		e := testEnsurer(t, labelled("appliance-abcde", applianceLabels()))
-		found, err := e.Find(context.TODO(), "forklift", checkLabels(), true)
-		if err != nil {
-			t.Fatalf("Find: %v", err)
-		}
-		if found != nil {
-			t.Errorf("a check lookup found the migration appliance %q", found.Name)
-		}
-	})
 }
 
 // A torn-down appliance is no use to whatever is asking: it is releasing its

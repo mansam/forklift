@@ -12,7 +12,10 @@ func TestBuildCheck(t *testing.T) {
 	provider := testProvider()
 	builder := &Builder{Provider: provider, Inventory: testInventory()}
 
-	appliance, err := builder.Check(testCopyApplianceTemplate())
+	cat := testCopyApplianceTemplate()
+	cat.Namespace = provider.Namespace
+	cat.UID = "a32905c9-6071-45d4-8700-2bdd58d0e07c"
+	appliance, err := builder.Check(cat)
 	if err != nil {
 		t.Fatalf("Check: %v", err)
 	}
@@ -35,12 +38,11 @@ func TestBuildCheck(t *testing.T) {
 		t.Errorf("Secret = %v, want the copyApplianceTemplate private secret", appliance.Spec.Secret)
 	}
 
-	// Generated, and found again by its labels rather than by its name.
-	if appliance.Name != "" {
-		t.Errorf("Name = %q, want it left for the API server", appliance.Name)
+	if len(appliance.Name) > maxVMNameLength {
+		t.Errorf("Name = %q, want at most %d characters", appliance.Name, maxVMNameLength)
 	}
-	if appliance.GenerateName != checkPrefix {
-		t.Errorf("GenerateName = %q, want %q", appliance.GenerateName, checkPrefix)
+	if appliance.Labels[api.LabelCopyApplianceTemplateUID] != string(cat.UID) {
+		t.Errorf("missing CAT UID label: %v", appliance.Labels)
 	}
 	if _, found := appliance.Labels[api.LabelVM]; found {
 		t.Errorf("label %q is set, but a check appliance has no source VM", api.LabelVM)
@@ -52,16 +54,6 @@ func TestBuildCheck(t *testing.T) {
 	if appliance.Labels[api.LabelProvider] != string(provider.UID) {
 		t.Errorf("label %q = %q, want the provider's UID",
 			api.LabelProvider, appliance.Labels[api.LabelProvider])
-	}
-}
-
-// The CopyAppliance's name is what its VM is cloned as, and vCenter rejects a
-// VM name over 80 characters. The API server appends its own suffix to the
-// prefix the builder sets, so the prefix has to leave room for it.
-func TestCheckPrefixFitsAVMName(t *testing.T) {
-	if len(checkPrefix)+generatedNameSuffixLength > maxVMNameLength {
-		t.Errorf("%q generates a %d character name, want at most %d",
-			checkPrefix, len(checkPrefix)+generatedNameSuffixLength, maxVMNameLength)
 	}
 }
 

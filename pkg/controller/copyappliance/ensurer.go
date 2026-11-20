@@ -26,14 +26,6 @@ func (r *Labeler) ApplianceLabels(provider *api.Provider, migrationUID types.UID
 	}
 }
 
-func (r *Labeler) CheckLabels(provider *api.Provider) map[string]string {
-	return map[string]string{
-		api.LabelApp:      api.AppForklift,
-		api.LabelSubapp:   api.SubappCheck,
-		api.LabelProvider: string(provider.UID),
-	}
-}
-
 // Ensurer finds and creates CopyAppliance CRs by label (names are GenerateName).
 type Ensurer struct {
 	Labeler Labeler

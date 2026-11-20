@@ -32,6 +32,7 @@ func Add(mgr manager.Manager) error {
 			Client:        mgr.GetClient(),
 			Log:           log,
 		},
+		APIReader: mgr.GetAPIReader(),
 	}
 	cnt, err := controller.New(Name, mgr, controller.Options{
 		Reconciler:              reconciler,
@@ -56,6 +57,7 @@ func Add(mgr manager.Manager) error {
 // Reconciler manages the lifecycle of copy appliance templates.
 type Reconciler struct {
 	base.Reconciler
+	APIReader client.Reader
 }
 
 // Reconcile deploys or tears down a template according to its deletion timestamp.
@@ -80,15 +82,12 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 		if !controllerutil.ContainsFinalizer(cat, api.CopyApplianceTemplateFinalizer) {
 			return
 		}
-		err = r.Teardown(ctx, cat)
-		if err != nil {
-			return
-		}
-		err = r.RemoveFinalizer(ctx, cat)
+		result.RequeueAfter, err = r.Teardown(ctx, cat)
 		return
 	}
 
 	if !r.NeedsReconcile(cat) {
+		result.RequeueAfter, err = r.CleanupCheck(ctx, cat)
 		return
 	}
 
@@ -100,6 +99,7 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 		}
 	}
 	cat.Status.BeginStagingConditions()
+	r.PrepareDeployment(cat)
 	err = r.Validate(ctx, cat)
 	if err != nil {
 		return
@@ -118,21 +118,25 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 	if err != nil {
 		return
 	}
-	if r.NeedsReconcile(cat) {
-		result.RequeueAfter = base.SlowReQ
-	}
+	// Terminal cleanup runs only after the verdict has been persisted.
+	result.RequeueAfter = base.SlowReQ
 	return
 }
 
+// NeedsReconcile reports whether deployment or verification still needs to run.
 func (r *Reconciler) NeedsReconcile(cat *api.CopyApplianceTemplate) bool {
-	needed := true
-	switch cat.Status.Phase {
-	case api.CopyApplianceTemplatePhaseSucceeded, api.CopyApplianceTemplatePhaseFailed:
-		if cat.Status.ObservedGeneration >= cat.Generation {
-			needed = false
-		}
+	if cat.Status.ObservedGeneration < cat.Generation {
+		return true
 	}
-	return needed
+	switch cat.Status.Phase {
+	case api.CopyApplianceTemplatePhaseSucceeded:
+		verdict := checkVerdict(cat)
+		return verdict == nil || verdict.Reason != checkPassed
+	case api.CopyApplianceTemplatePhaseFailed:
+		return cat.Status.FindCondition(checkCondition) != nil && checkVerdict(cat) == nil
+	default:
+		return true
+	}
 }
 
 // AddFinalizer registers the controller's cleanup responsibility.
@@ -171,7 +175,7 @@ func (r CopyApplianceTemplatePredicate) Update(e event.TypedUpdateEvent[*api.Cop
 			ObjectNew: e.ObjectNew,
 		})
 	}
-	return changed || object.Status.Phase == api.CopyApplianceTemplatePhaseRunning || !object.DeletionTimestamp.IsZero()
+	return changed || !object.DeletionTimestamp.IsZero()
 }
 
 func (r CopyApplianceTemplatePredicate) Delete(e event.TypedDeleteEvent[*api.CopyApplianceTemplate]) bool {

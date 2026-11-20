@@ -30,9 +30,8 @@ const ApplianceContainerImageName = "localhost/forklift-copy-appliance"
 const AppliancePodmanLoadCommand = "/usr/local/bin/copy-appliance-template-podman load"
 
 // An appliance is cloned under the name its CR was given, and vCenter rejects a
-// VM name over 80 characters. The API server appends a ~5-char suffix to a
-// GenerateName, so the prefixes below stay well short of that. Nothing reads
-// these names back; appliances are found by their labels.
+// VM name over 80 characters. The check name includes a Kubernetes UID;
+// migration appliance names include a VM reference and a generated suffix.
 const (
 	rootResourcePool = "Resources"
 	appliancePrefix  = "forklift-copy-"
