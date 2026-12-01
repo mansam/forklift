@@ -27,7 +27,7 @@ func withSyncSettings(t interface {
 	Settings.Features.CopyAppliance = true
 	Settings.BaseDiskContainerImage = "registry.example/rhel:9"
 	Settings.ContainerImage = "quay.io/example/appliance:latest"
-	Settings.TemplateCPU = 4
+	Settings.TemplateCPUs = 4
 	Settings.TemplateMemoryMiB = 8192
 	Settings.BuilderImage = "builder:latest"
 }

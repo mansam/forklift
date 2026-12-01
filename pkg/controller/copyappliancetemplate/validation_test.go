@@ -107,7 +107,7 @@ var _ = Describe("CopyApplianceTemplate deployment", func() {
 		_, status := pass(ctx, cl)
 		Expect(status.Phase).To(Equal(api.CopyApplianceTemplatePhasePending))
 		Expect(status.IsReady()).To(BeFalse())
-		Expect(status.HasCondition(templateNameNotValid, folderNotValid, datastoreNotValid, networkNotValid)).To(BeTrue())
+		Expect(status.HasCondition(templateNameNotValid, FolderNotValid, DatastoreNotValid, NetworkNotValid)).To(BeTrue())
 		Expect(status.ObservedGeneration).To(Equal(tpl.Generation))
 	})
 
@@ -117,7 +117,7 @@ var _ = Describe("CopyApplianceTemplate deployment", func() {
 
 		_, status := pass(ctx, cl)
 		Expect(status.Phase).To(Equal(api.CopyApplianceTemplatePhasePending))
-		Expect(status.HasCondition(folderNotValid)).To(BeTrue())
+		Expect(status.HasCondition(FolderNotValid)).To(BeTrue())
 	},
 		Entry("relative path", "dc/vm"),
 		Entry("inventory root", "/"),

@@ -64,7 +64,7 @@ func (r *TeardownRunner) Run(ctx context.Context) (reQ time.Duration, err error)
 			return
 		}
 	}
-	err = r.context.CheckInstance()
+	err = r.context.MatchInstanceUUID()
 	if err != nil {
 		return
 	}

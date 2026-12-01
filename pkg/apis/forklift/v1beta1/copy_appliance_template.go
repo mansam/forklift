@@ -1,6 +1,7 @@
 package v1beta1
 
 import (
+	"github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1/ref"
 	libcnd "github.com/kubev2v/forklift/pkg/lib/condition"
 	core "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -9,7 +10,7 @@ import (
 const CopyApplianceTemplateFinalizer = "forklift/copy-appliance-template"
 
 // LabelCopyApplianceTemplate marks build pods owned by a CopyApplianceTemplate (value is the
-// template name).
+// template UID).
 const LabelCopyApplianceTemplate = "forklift.konveyor.io/copy-appliance-template"
 
 // LabelCopyApplianceTemplateUID identifies the template instance that owns a check appliance.
@@ -44,18 +45,19 @@ const (
 
 // Reasons for the CopyApplianceChecked condition.
 const (
-	CopyApplianceCheckPassed = "CopyApplianceCheckPassed"
-	CopyApplianceCheckFailed = "CopyApplianceCheckFailed"
+	CopyApplianceTemplateBuildPodFailed = "BuildPodFailed"
+	CopyApplianceCheckPassed            = "CopyApplianceCheckPassed"
+	CopyApplianceCheckFailed            = "CopyApplianceCheckFailed"
 )
 
 // CopyApplianceTemplateResources defines CPU and memory for the OVF descriptor.
 type CopyApplianceTemplateResources struct {
 	// +optional
 	// +kubebuilder:default:=2
-	CPU int32 `json:"cpu,omitempty"`
+	CPU int `json:"cpu,omitempty"`
 	// +optional
 	// +kubebuilder:default:=4096
-	MemoryMiB int32 `json:"memoryMiB,omitempty"`
+	MemoryMiB int `json:"memoryMiB,omitempty"`
 }
 
 // CopyApplianceTemplateBaseDisk configures the read-only containerdisk base image.
@@ -74,7 +76,7 @@ type CopyApplianceTemplateBaseDisk struct {
 // CopyApplianceTemplateSpec defines the desired state of CopyApplianceTemplate.
 type CopyApplianceTemplateSpec struct {
 	// Reference to a vSphere Provider.
-	Provider core.ObjectReference `json:"provider"`
+	Provider core.ObjectReference `json:"provider" ref:"Provider"`
 	// Base containerdisk image for overlay customization.
 	// +optional
 	BaseDisk CopyApplianceTemplateBaseDisk `json:"baseDisk,omitempty"`
@@ -83,13 +85,17 @@ type CopyApplianceTemplateSpec struct {
 	TemplateName string `json:"templateName,omitempty"`
 	// Canonical inventory path of the target datastore.
 	// +kubebuilder:validation:Pattern=`^/[^/].*`
-	Datastore string `json:"datastore"`
+	Datastore ref.Ref `json:"datastore"`
 	// Absolute vSphere VM inventory path, such as /Datacenter/vm or /Datacenter/vm/Migration.
 	// +kubebuilder:validation:Pattern=`^/[^/].*`
-	Folder string `json:"folder"`
+	Folder ref.Ref `json:"folder"`
 	// Canonical inventory path of the appliance port group.
 	// +kubebuilder:validation:Pattern=`^/[^/].*`
-	Network string `json:"network"`
+	Network ref.Ref `json:"network"`
+	//
+	Host ref.Ref `json:"host"`
+	//
+	ResourcePool ref.Ref `json:"resourcePool"`
 	// Multus NAD for the OVA build pod (same as Plan.spec.transferNetwork).
 	// +optional
 	TransferNetwork *core.ObjectReference `json:"transferNetwork,omitempty"`
@@ -148,9 +154,13 @@ type CopyApplianceTemplateStatus struct {
 
 // CopyApplianceTemplateReferenced contains the resolved inputs for deployment.
 type CopyApplianceTemplateReferenced struct {
-	Provider     *Provider
-	Credentials  *core.Secret
-	SSHPublicKey string
+	Provider       *Provider
+	ProviderSecret *core.Secret
+	Folder         ref.Ref
+	Datastore      ref.Ref
+	Network        ref.Ref
+	Host           ref.Ref
+	ResourcePool   ref.Ref
 }
 
 // +genclient
@@ -166,8 +176,9 @@ type CopyApplianceTemplateReferenced struct {
 type CopyApplianceTemplate struct {
 	meta.TypeMeta   `json:",inline"`
 	meta.ObjectMeta `json:"metadata,omitempty"`
-	Spec            CopyApplianceTemplateSpec   `json:"spec"`
-	Status          CopyApplianceTemplateStatus `json:"status,omitempty"`
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable"
+	Spec   CopyApplianceTemplateSpec   `json:"spec"`
+	Status CopyApplianceTemplateStatus `json:"status,omitempty"`
 }
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object

@@ -270,6 +270,17 @@ func (r *ProviderClient) Host(ref *base.Ref) (object interface{}, err error) {
 	return r.Finder().Host(ref)
 }
 
+// Find a Folder by ref.
+// Returns the matching resource and:
+//
+//	ProviderNotSupportedErr
+//	ProviderNotReadyErr
+//	NotFoundErr
+//	RefNotUniqueErr
+func (r *ProviderClient) Folder(ref *base.Ref) (object interface{}, err error) {
+	return r.Finder().Folder(ref)
+}
+
 // Evaluate the status.
 // Returns:
 //

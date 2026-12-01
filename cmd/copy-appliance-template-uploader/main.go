@@ -6,23 +6,25 @@ import (
 	"os"
 	"time"
 
-	"github.com/vmware/govmomi/vim25/types"
-
-	"github.com/kubev2v/forklift/pkg/copyappliancetemplate/version"
+	"github.com/kubev2v/forklift/cmd/copy-appliance-template-uploader/settings"
 	templatevsphere "github.com/kubev2v/forklift/pkg/copyappliancetemplate/vsphere"
 	"github.com/kubev2v/forklift/pkg/lib/logging"
 	libvsphere "github.com/kubev2v/forklift/pkg/lib/vsphere"
-	"github.com/kubev2v/forklift/pkg/settings"
+	"github.com/vmware/govmomi/vim25/types"
 )
+
+var Settings = &settings.Settings
 
 var log = logging.WithName("copy-appliance-template-uploader")
 
 func main() {
+	Settings.Load()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 	defer cancel()
 
-	if err := run(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "copy-appliance-template-uploader: %v\n", err)
+	err := run(ctx)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "copy-appliance-template-uploader: %v\n", err)
 		os.Exit(1)
 	}
 }
@@ -33,10 +35,10 @@ func run(ctx context.Context) error {
 	gc, err := libvsphere.Connect(
 		ctx,
 		url,
-		os.Getenv(settings.VCenterUser),
-		os.Getenv(settings.VCenterPassword),
-		os.Getenv(settings.VCenterThumbprint),
-		settings.LookupBool(settings.VCenterInsecure, false),
+		Settings.VCenter.User,
+		Settings.VCenter.Password,
+		Settings.VCenter.Thumbprint,
+		Settings.VCenter.Insecure,
 	)
 	if err != nil {
 		return err
@@ -49,19 +51,19 @@ func run(ctx context.Context) error {
 
 	opts := templatevsphere.ImportOptions{
 		Placement: templatevsphere.Placement{
-			Folder:    types.ManagedObjectReference{Type: "Folder", Value: os.Getenv(settings.CopyApplianceTemplateFolderID)},
-			Datastore: types.ManagedObjectReference{Type: "Datastore", Value: os.Getenv(settings.CopyApplianceTemplateDatastoreID)},
-			Network:   types.ManagedObjectReference{Type: os.Getenv(settings.CopyApplianceTemplateNetworkType), Value: os.Getenv(settings.CopyApplianceTemplateNetworkID)},
-			Host:      types.ManagedObjectReference{Type: "HostSystem", Value: os.Getenv(settings.CopyApplianceTemplateHostID)},
-			Pool:      types.ManagedObjectReference{Type: "ResourcePool", Value: os.Getenv(settings.CopyApplianceTemplateResourcePoolID)},
+			Folder:    types.ManagedObjectReference{Type: "Folder", Value: Settings.Placement.Folder.ID},
+			Datastore: types.ManagedObjectReference{Type: "Datastore", Value: Settings.Placement.Datastore.ID},
+			Network:   types.ManagedObjectReference{Type: Settings.Placement.Network.Type, Value: Settings.Placement.Network.ID},
+			Host:      types.ManagedObjectReference{Type: "HostSystem", Value: Settings.Placement.Host.ID},
+			Pool:      types.ManagedObjectReference{Type: "ResourcePool", Value: Settings.Placement.ResourcePool.ID},
 		},
-		Name:               os.Getenv(settings.CopyApplianceTemplateName),
-		VMDKPath:           settings.Lookup(settings.CopyApplianceTemplateVMDKPath, settings.DefaultBuildPodVMDKPath),
-		CPUs:               int32(settings.LookupInt(settings.CopyApplianceTemplateBuildPodCPUs, int(version.DefaultCPU))),
-		MemoryMiB:          int32(settings.LookupInt(settings.CopyApplianceTemplateBuildPodMemoryMiB, int(version.DefaultMemoryMiB))),
-		TemplateDiskHash:   os.Getenv(settings.CopyApplianceTemplateContentHash),
-		TemplateConfigHash: os.Getenv(settings.CopyApplianceTemplateConfigHash),
-		BaseContainerImage: os.Getenv(settings.CopyApplianceTemplateBaseContainerImage),
+		Name:               Settings.Name,
+		VMDKPath:           Settings.RootDisk.VMDKPath,
+		CPUs:               Settings.Resources.CPUs,
+		MemoryMiB:          Settings.Resources.MemoryMiB,
+		TemplateDiskHash:   Settings.Hashes.Content,
+		TemplateConfigHash: Settings.Hashes.Config,
+		BaseContainerImage: Settings.BaseContainerImage,
 	}
 	ref, err := client.ImportOVF(ctx, opts)
 	if err != nil {

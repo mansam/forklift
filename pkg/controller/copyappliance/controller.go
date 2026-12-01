@@ -215,16 +215,7 @@ func (r *Reconciler) RemoveFinalizer(ctx context.Context, appliance *api.CopyApp
 // to the source provider. The caller owns the returned context and must Close
 // it.
 func (r *Reconciler) ApplianceContext(ctx context.Context, appliance *api.CopyAppliance) (ac *ApplianceContext, err error) {
-	providerKey := types.NamespacedName{
-		Namespace: appliance.Spec.Provider.Namespace,
-		Name:      appliance.Spec.Provider.Name,
-	}
-	provider := &api.Provider{}
-	err = r.Get(ctx, providerKey, provider)
-	if err != nil {
-		err = liberr.Wrap(err)
-		return
-	}
+	provider := appliance.Status.Referenced.Provider
 	secretKey := types.NamespacedName{
 		Namespace: provider.Spec.Secret.Namespace,
 		Name:      provider.Spec.Secret.Name,
@@ -235,49 +226,10 @@ func (r *Reconciler) ApplianceContext(ctx context.Context, appliance *api.CopyAp
 		err = liberr.Wrap(err)
 		return
 	}
-	applianceSecret, err := r.applianceSecret(ctx, appliance)
+	ac, err = NewApplianceContext(ctx, appliance, provider, secret, r.Log)
 	if err != nil {
 		return
 	}
-	ac, err = NewApplianceContext(ctx, appliance, provider, secret, applianceSecret, r.Log)
-	if err != nil {
-		return
-	}
-	return
-}
-
-// applianceSecret resolves the secret the appliance is reached with: the SSH
-// key pair it is configured over and the mutual-TLS material it serves its
-// exports with. Spec.Secret.Name is required. A named secret that is not there
-// is reported as none rather than as an error: failing here would stop a
-// teardown too, leaving an appliance that cannot be deleted and read locks on
-// the source vmdks with nothing left to release them. Only the configure and
-// export steps need the object, and they name the secret when it is missing.
-func (r *Reconciler) applianceSecret(ctx context.Context, appliance *api.CopyAppliance) (secret *core.Secret, err error) {
-	ref := appliance.Spec.Secret
-	if ref.Name == "" {
-		err = liberr.New("the appliance secret is required")
-		return
-	}
-	namespace := ref.Namespace
-	if namespace == "" {
-		namespace = appliance.Namespace
-	}
-	key := types.NamespacedName{Namespace: namespace, Name: ref.Name}
-	found := &core.Secret{}
-	err = r.Get(ctx, key, found)
-	if err != nil {
-		if k8serrors.IsNotFound(err) {
-			r.Log.Info("The appliance secret is not there.",
-				"namespace", key.Namespace,
-				"name", key.Name)
-			err = nil
-			return
-		}
-		err = liberr.Wrap(err)
-		return
-	}
-	secret = found
 	return
 }
 

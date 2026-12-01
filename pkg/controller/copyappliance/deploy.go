@@ -57,7 +57,7 @@ func (r *DeployRunner) Run(ctx context.Context) (reQ time.Duration, err error) {
 			return
 		}
 	}
-	err = r.context.CheckInstance()
+	err = r.context.MatchInstanceUUID()
 	if err != nil {
 		return
 	}
@@ -133,7 +133,6 @@ func (r *DeployRunner) execute(ctx context.Context) (reQ time.Duration, err erro
 			r.NextPhase()
 			return
 		}
-		// A vSphere task, which settles in seconds.
 		reQ = base.SlowReQ
 	case api.PhaseWaitForNetwork:
 		done, waitErr := r.WaitForNetwork(ctx)
@@ -148,7 +147,6 @@ func (r *DeployRunner) execute(ctx context.Context) (reQ time.Duration, err erro
 		// Slower than the task waits. Those are waiting on vSphere, which
 		// settles in seconds; this one is waiting on a guest to boot and on
 		// VMware Tools to start answering, which takes a minute or more.
-		// Polling it at the task cadence buys nothing but vCenter logins.
 		reQ = base.LongReQ
 	case api.PhaseSetupAppliance:
 		done, setupErr := r.SetupAppliance(ctx)
@@ -161,14 +159,8 @@ func (r *DeployRunner) execute(ctx context.Context) (reQ time.Duration, err erro
 			return
 		}
 		// The pod watch requeues on every change the pod makes, so this is a
-		// backstop for a missed event rather than the poll that drives the
-		// step.
+		// backstop for a missed event.
 		reQ = base.LongReQ
-	case api.PhaseLoadImage, api.PhaseConfigure:
-		// Both steps now run in the setup pod, which does the whole job and is
-		// safe to re-enter whatever state the appliance is in. An appliance an
-		// older controller left on either phase restarts there.
-		r.context.Appliance.Status.Phase = api.PhaseSetupAppliance
 	case api.PhaseWaitForExports:
 		done, waitErr := r.context.WaitForExports(ctx)
 		if waitErr != nil {

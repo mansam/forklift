@@ -279,22 +279,17 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 		return
 	}
 
-	// Ensure SSH keys for vSphere providers
 	if provider.Type() == api.VSphere {
+		// Ensure SSH keys for vSphere providers
 		err = r.ensureSSHKeys(provider)
 		if err != nil {
 			r.Log.Error(err, "failed to ensure SSH keys for vSphere provider")
 			return
 		}
 		if Settings.Features.CopyAppliance {
-			err = r.ensureCopyApplianceTemplateSSHKeys(provider)
+			err = r.EnsureCopyApplianceTemplate(ctx, provider)
 			if err != nil {
-				r.Log.Error(err, "Failed to ensure copy appliance template SSH keys for vSphere provider.")
 				return
-			}
-			err = newCopyApplianceTemplateSync(r.Client, provider).Run(ctx)
-			if err != nil {
-				r.Log.Error(err, "Failed to reconcile copy appliance template for vSphere provider.")
 			}
 		}
 	}
@@ -575,80 +570,6 @@ func (r *Reconciler) ensureSSHKeys(provider *api.Provider) error {
 	}
 
 	r.Log.Info("SSH keys generated and stored successfully", "provider", provider.Name)
-	return nil
-}
-
-// ensureCopyApplianceTemplateSSHKeys generates and stores SSH keys for copyApplianceTemplate appliance VMs.
-func (r *Reconciler) ensureCopyApplianceTemplateSSHKeys(provider *api.Provider) error {
-	if provider.Type() != api.VSphere {
-		return nil
-	}
-	providerName := provider.Name
-	if providerName == "" {
-		return fmt.Errorf("provider name is empty")
-	}
-
-	privateSecretName, err := util.GenerateCopyApplianceSSHPrivateSecretName(providerName)
-	if err != nil {
-		return fmt.Errorf("failed to generate copyApplianceTemplate SSH private secret name: %w", err)
-	}
-	publicSecretName, err := util.GenerateCopyApplianceSSHPublicSecretName(providerName)
-	if err != nil {
-		return fmt.Errorf("failed to generate copyApplianceTemplate SSH public secret name: %w", err)
-	}
-
-	existing, err := r.getSSHKeySecret(provider.Namespace, privateSecretName)
-	if err == nil {
-		r.Log.V(1).Info("Copy appliance SSH keys already exist for provider", "provider", provider.Name)
-		// A secret predating the merge of the two appliance secrets holds only
-		// the SSH key. Fill in the TLS material rather than regenerating the key
-		// pair, whose public half is already built into the copy appliance template.
-		if err := r.ensureCopyApplianceTemplateTLS(existing); err != nil {
-			return err
-		}
-	} else if !k8serr.IsNotFound(err) {
-		return fmt.Errorf("failed to check for existing copyApplianceTemplate SSH private key secret: %w", err)
-	} else {
-		r.Log.Info("Generating copyApplianceTemplate SSH keys for vSphere provider", "provider", provider.Name)
-		privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
-		if err != nil {
-			return fmt.Errorf("failed to generate RSA key: %w", err)
-		}
-
-		privateKeyPEM := &pem.Block{
-			Type:  "RSA PRIVATE KEY",
-			Bytes: x509.MarshalPKCS1PrivateKey(privateKey),
-		}
-		privateKeyBytes := pem.EncodeToMemory(privateKeyPEM)
-
-		publicKey, err := ssh.NewPublicKey(&privateKey.PublicKey)
-		if err != nil {
-			return fmt.Errorf("failed to create SSH public key: %w", err)
-		}
-		publicKeyBytes := ssh.MarshalAuthorizedKey(publicKey)
-
-		// The TLS material goes in with the key rather than in a later update: the
-		// reconciler reads through the informer cache, where a secret just created
-		// is not there to be read back yet.
-		privateData, err := copyApplianceTemplateTLS()
-		if err != nil {
-			return fmt.Errorf("failed to generate copyApplianceTemplate TLS material: %w", err)
-		}
-		privateData["private-key"] = privateKeyBytes
-
-		err = r.storeSSHKeySecret(provider.Namespace, privateSecretName, privateData, provider, "copy-appliance-ssh-keys")
-		if err != nil {
-			return fmt.Errorf("failed to store copyApplianceTemplate private key: %w", err)
-		}
-		err = r.storeSSHKeySecret(provider.Namespace, publicSecretName, map[string][]byte{"public-key": publicKeyBytes}, provider, "copy-appliance-ssh-keys")
-		if err != nil {
-			return fmt.Errorf("failed to store copyApplianceTemplate public key: %w", err)
-		}
-		r.Log.Info("Copy appliance SSH keys generated and stored successfully", "provider", provider.Name)
-	}
-
-	provider.Status.CopyApplianceSSHPrivateSecret = privateSecretName
-	provider.Status.CopyApplianceSSHPublicSecret = publicSecretName
 	return nil
 }
 

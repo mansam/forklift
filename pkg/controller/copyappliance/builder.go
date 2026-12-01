@@ -47,24 +47,6 @@ func (r *Builder) Appliance(copyApplianceTemplate *api.CopyApplianceTemplate, vm
 	return appliance, nil
 }
 
-// Check builds a diskless CopyAppliance for template verification.
-func (r *Builder) Check(cat *api.CopyApplianceTemplate) (*api.CopyAppliance, error) {
-	appliance, err := r.build(cat)
-	if err != nil {
-		return nil, err
-	}
-	// Reserve the same name on each create to prevent duplicate checks.
-	appliance.Name = checkPrefix + string(cat.UID)
-	appliance.Namespace = cat.Namespace
-	appliance.Labels = map[string]string{
-		api.LabelApp:                      api.AppForklift,
-		api.LabelSubapp:                   api.SubappCheck,
-		api.LabelProvider:                 string(r.Provider.UID),
-		api.LabelCopyApplianceTemplateUID: string(cat.UID),
-	}
-	return appliance, nil
-}
-
 func (r *Builder) build(copyApplianceTemplate *api.CopyApplianceTemplate) (*api.CopyAppliance, error) {
 	provider := r.Provider
 	if provider.Type() != api.VSphere {

@@ -4,9 +4,9 @@ import (
 	"context"
 	"time"
 
+	"github.com/kubev2v/forklift/pkg/settings"
 	core "k8s.io/api/core/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apiserver/pkg/storage/names"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -20,11 +20,18 @@ import (
 
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
 	"github.com/kubev2v/forklift/pkg/controller/base"
-	"github.com/kubev2v/forklift/pkg/copyappliancetemplate/version"
 	liberr "github.com/kubev2v/forklift/pkg/lib/error"
 	"github.com/kubev2v/forklift/pkg/lib/logging"
 	libref "github.com/kubev2v/forklift/pkg/lib/ref"
 )
+
+// Name of the controller, used for its logger and its event source.
+const Name = "copy-appliance-template"
+
+// Settings are the forklift settings the controller reads.
+var Settings = &settings.Settings
+
+var log = logging.WithName(Name)
 
 // Add registers the copy appliance template controller with the manager.
 func Add(mgr manager.Manager) error {
@@ -34,7 +41,6 @@ func Add(mgr manager.Manager) error {
 			Client:        mgr.GetClient(),
 			Log:           log,
 		},
-		APIReader: mgr.GetAPIReader(),
 	}
 	cnt, err := controller.New(Name, mgr, controller.Options{
 		Reconciler:              reconciler,
@@ -48,26 +54,53 @@ func Add(mgr manager.Manager) error {
 	if err != nil {
 		return err
 	}
-	return cnt.Watch(
-		source.Kind(mgr.GetCache(), &core.Pod{}, copyApplianceTemplateForBuildPodMapper(),
-			predicate.NewTypedPredicateFuncs(func(obj *core.Pod) bool {
-				_, ok := obj.Labels[api.LabelCopyApplianceTemplate]
-				return ok
-			})))
+	err = cnt.Watch(
+		source.Kind(mgr.GetCache(), &core.Pod{}, handler.TypedEnqueueRequestForOwner[*core.Pod](
+			mgr.GetScheme(),
+			mgr.GetRESTMapper(),
+			&api.CopyApplianceTemplate{},
+			handler.OnlyControllerOwner(),
+		),
+		))
+	if err != nil {
+		return err
+	}
+	err = cnt.Watch(source.Kind(
+		mgr.GetCache(),
+		&api.CopyAppliance{},
+		handler.TypedEnqueueRequestForOwner[*api.CopyAppliance](
+			mgr.GetScheme(),
+			mgr.GetRESTMapper(),
+			&api.CopyApplianceTemplate{},
+			handler.OnlyControllerOwner(),
+		),
+	))
+	if err != nil {
+		return err
+	}
+	return cnt.Watch(source.Kind(
+		mgr.GetCache(),
+		&api.Provider{},
+		libref.TypedHandler[*api.Provider](&api.CopyApplianceTemplate{}),
+	))
 }
 
 // Reconciler manages the lifecycle of copy appliance templates.
 type Reconciler struct {
 	base.Reconciler
-	APIReader client.Reader
 }
 
 // Reconcile deploys or tears down a template according to its deletion timestamp.
 func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (result reconcile.Result, err error) {
-	r.Log = logging.WithName(names.SimpleNameGenerator.GenerateName(Name+"|"), "copyApplianceTemplate", request)
+	r.Log = logging.WithName(
+		names.SimpleNameGenerator.GenerateName(Name+"|"),
+		"copy-appliance-template",
+		request)
 	r.Started()
 	defer func() {
-		result.RequeueAfter = r.Ended(result.RequeueAfter, err)
+		result.RequeueAfter = r.Ended(
+			result.RequeueAfter,
+			err)
 		err = nil
 	}()
 
@@ -79,7 +112,6 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 		}
 		return
 	}
-
 	if !cat.DeletionTimestamp.IsZero() {
 		if !controllerutil.ContainsFinalizer(cat, api.CopyApplianceTemplateFinalizer) {
 			return
@@ -87,6 +119,9 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 		result.RequeueAfter, err = r.Teardown(ctx, cat)
 		return
 	}
+	defer func() {
+		r.Log.V(2).Info("Conditions.", "all", cat.Status.Conditions)
+	}()
 
 	err = r.AddFinalizer(ctx, cat)
 	if err != nil {
@@ -97,55 +132,35 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 	if err != nil {
 		return
 	}
-	blocked := cat.Status.HasBlockerCondition()
-	if !blocked && cat.Status.ObservedGeneration == cat.Generation {
-		phase := cat.Status.Phase
-		if phase == api.CopyApplianceTemplatePhaseFailed && cat.Status.FindCondition(api.CopyApplianceChecked) == nil {
-			result.RequeueAfter, err = r.probes(cat).CleanupCheck(ctx)
-			return
-		}
-		verdict := version.CurrentVerification(cat, cat.Status.Referenced.Provider, Settings.ContainerImage)
-		if (phase == api.CopyApplianceTemplatePhaseSucceeded && verdict == api.CopyApplianceCheckPassed) ||
-			(phase == api.CopyApplianceTemplatePhaseFailed && verdict == api.CopyApplianceCheckFailed) {
-			// Delete the probe only after its verdict is present in persisted status.
-			result.RequeueAfter, err = r.probes(cat).CleanupCheck(ctx)
-			if result.RequeueAfter == 0 {
-				// Provider and image changes do not enqueue the CAT.
-				result.RequeueAfter = base.LongReQ
-			}
-			return
-		}
-	}
 
-	r.PrepareDeployment(cat)
-	if !blocked {
-		err = r.Deploy(ctx, cat)
+	if !cat.Status.HasBlockerCondition() {
+		// Deploy may set conditions.
+		result.RequeueAfter, err = r.Deploy(ctx, cat)
 		if err != nil {
 			return
 		}
 	}
-	r.ResolvePhaseConditions(cat)
+
+	// End staging conditions.
 	cat.Status.EndStagingConditions()
+
+	// Record events.
 	r.Record(cat, cat.Status.Conditions)
+
+	// Apply changes.
 	cat.Status.ObservedGeneration = cat.Generation
-	err = liberr.Wrap(r.Status().Update(ctx, cat))
+	err = r.Status().Update(ctx, cat)
 	if err != nil {
+		err = liberr.Wrap(err)
 		return
 	}
-	if blocked {
-		// Persist blockers even when appliance deletion needs another attempt.
-		_, err = r.probes(cat).CleanupCheck(ctx)
-	}
-	result.RequeueAfter = base.SlowReQ
+
+	// Done
 	return
 }
 
 // Teardown waits for the check appliance before deleting the template and its build pods.
 func (r *Reconciler) Teardown(ctx context.Context, cat *api.CopyApplianceTemplate) (wait time.Duration, err error) {
-	wait, err = r.probes(cat).CleanupCheck(ctx)
-	if err != nil || wait > 0 {
-		return
-	}
 	d := Deleter{Client: r.Client, Template: cat}
 	err = d.VCenterTemplate(ctx)
 	if err != nil {
@@ -202,19 +217,4 @@ func (r CopyApplianceTemplatePredicate) Update(e event.TypedUpdateEvent[*api.Cop
 func (r CopyApplianceTemplatePredicate) Delete(e event.TypedDeleteEvent[*api.CopyApplianceTemplate]) bool {
 	libref.Mapper.Delete(event.DeleteEvent{Object: e.Object})
 	return true
-}
-
-func copyApplianceTemplateForBuildPodMapper() handler.TypedEventHandler[*core.Pod, reconcile.Request] {
-	return handler.TypedEnqueueRequestsFromMapFunc(func(_ context.Context, pod *core.Pod) []reconcile.Request {
-		name := pod.Labels[api.LabelCopyApplianceTemplate]
-		if name == "" {
-			return nil
-		}
-		return []reconcile.Request{{
-			NamespacedName: types.NamespacedName{
-				Namespace: pod.Namespace,
-				Name:      name,
-			},
-		}}
-	})
 }

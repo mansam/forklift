@@ -48,21 +48,20 @@ type ApplianceContext struct {
 // NewApplianceContext connects to the source vCenter and resolves the
 // appliance's datacenter and inventory folder. The caller owns the returned
 // context and must Close it.
-func NewApplianceContext(ctx context.Context, appliance *api.CopyAppliance, provider *api.Provider, secret, applianceSecret *core.Secret, log logging.LevelLogger) (ac *ApplianceContext, err error) {
+func NewApplianceContext(ctx context.Context, appliance *api.CopyAppliance, provider *api.Provider, providerSecret *core.Secret, log logging.LevelLogger) (ac *ApplianceContext, err error) {
 	ac = &ApplianceContext{
-		Appliance:       appliance,
-		Secret:          secret,
-		ApplianceSecret: applianceSecret,
-		Log:             log,
-		NbdSsl:          provider.CopyApplianceNbdSsl(),
+		Appliance: appliance,
+		Secret:    providerSecret,
+		Log:       log,
+		NbdSsl:    provider.CopyApplianceNbdSsl(),
 	}
 	ac.VCenter, err = libvsphere.ConnectProvider(
 		ctx,
 		provider.Spec.URL,
-		string(secret.Data["user"]),
-		string(secret.Data["password"]),
+		string(providerSecret.Data["user"]),
+		string(providerSecret.Data["password"]),
 		provider.Status.Fingerprint,
-		secret)
+		providerSecret)
 	if err != nil {
 		err = liberr.Wrap(err)
 		return
@@ -73,17 +72,12 @@ func NewApplianceContext(ctx context.Context, appliance *api.CopyAppliance, prov
 		return
 	}
 	ac.finder = s.Finder
-	ac.datacenter, err = ac.finder.DatacenterOrDefault(ctx, ac.Appliance.Spec.Datacenter)
+	ac.datacenter, err = ac.finder.DatacenterOrDefault(ctx, provider.Setting("datacenter"))
 	if err != nil {
 		err = liberr.Wrap(err)
 		return
 	}
 	ac.finder.SetDatacenter(ac.datacenter)
-	ac.folder, err = ac.finder.FolderOrDefault(ctx, ac.Appliance.Spec.Folder)
-	if err != nil {
-		err = liberr.Wrap(err)
-		return
-	}
 	return
 }
 
@@ -110,11 +104,11 @@ func (r *ApplianceContext) InstanceUUID() (uuid string) {
 	return
 }
 
-// CheckInstance verifies that the recorded moRef was written against the
+// MatchInstanceUUID verifies that the recorded moRef was written against the
 // vCenter we are connected to. A moRef is only unique within one vCenter, so
 // acting on one recorded elsewhere would mean destroying a stranger's VM. An
 // appliance that recorded no instance predates the field and is adopted.
-func (r *ApplianceContext) CheckInstance() (err error) {
+func (r *ApplianceContext) MatchInstanceUUID() (err error) {
 	recorded := r.Appliance.Status.VCenterInstanceUUID
 	connected := r.InstanceUUID()
 	if recorded == "" || connected == "" || recorded == connected {
@@ -124,6 +118,56 @@ func (r *ApplianceContext) CheckInstance() (err error) {
 		"vcenter instance uuid mismatch",
 		"recorded", recorded,
 		"connected", connected)
+	return
+}
+
+const ApplianceUIDKey = "forklift.konveyor.io/copy-appliance-uid"
+
+func (r *ApplianceContext) _CloneVM(ctx context.Context) (task *object.Task, err error) {
+	cat := r.Appliance.Status.Referenced.CopyApplianceTemplate
+	templateVM := r.VM(cat.Status.Template.Moref)
+	devices, err := templateVM.Device(ctx)
+	if err != nil {
+		err = liberr.Wrap(err)
+		return
+	}
+	changes, err := r.buildAttachDiskChanges(devices)
+	if err != nil {
+		return
+	}
+	cloneSpec := types.VirtualMachineCloneSpec{
+		Location: types.VirtualMachineRelocateSpec{
+			Host:      &types.ManagedObjectReference{Type: "HostSystem", Value: r.Appliance.Status.Referenced.Host.ID},
+			Pool:      &types.ManagedObjectReference{Type: "ResourcePool", Value: r.Appliance.Status.Referenced.ResourcePool.ID},
+			Datastore: &types.ManagedObjectReference{Type: "Datastore", Value: r.Appliance.Status.Referenced.Datastore.ID},
+		},
+		Config: &types.VirtualMachineConfigSpec{
+			Annotation:   api.CopyApplianceAnnotation,
+			DeviceChange: changes,
+			ExtraConfig: []types.BaseOptionValue{
+				&types.OptionValue{Key: ApplianceUIDKey, Value: string(r.Appliance.UID)},
+			},
+		},
+		PowerOn: true,
+	}
+	encrypted, profiles, err := r.sourceEncryption(ctx)
+	if err != nil {
+		return
+	}
+	if encrypted {
+		cloneSpec.Location.Profile = profiles
+		cloneSpec.Config.VmProfile = profiles
+		r.Log.Info("Encrypting copy appliance during clone with source VM storage policy.",
+			"source", r.Appliance.Status.Referenced.VM)
+	}
+	folder := object.NewFolder(r.VCenter.Client, types.ManagedObjectReference{
+		Type: "Folder", Value: r.Appliance.Status.Referenced.Folder.ID,
+	})
+	task, err = templateVM.Clone(ctx, folder, r.Appliance.Name, cloneSpec)
+	if err != nil {
+		err = liberr.Wrap(err, "template", cat.Status.Template.Moref, "folder", r.Appliance.Status.Referenced.Folder.ID)
+		return
+	}
 	return
 }
 

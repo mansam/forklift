@@ -15,10 +15,11 @@ import (
 
 // Routes.
 const (
-	VMParam      = "vm"
-	VMCollection = "vms"
-	VMsRoot      = ProviderRoot + "/" + VMCollection
-	VMRoot       = VMsRoot + "/:" + VMParam
+	TemplateParam = "template"
+	VMParam       = "vm"
+	VMCollection  = "vms"
+	VMsRoot       = ProviderRoot + "/" + VMCollection
+	VMRoot        = VMsRoot + "/:" + VMParam
 )
 
 // Virtual Machine handler.
@@ -62,7 +63,24 @@ func (h VMHandler) List(ctx *gin.Context) {
 	h.Detail = model.MaxDetail
 	db := h.Collector.DB()
 	list := []model.VM{}
-	err = db.List(&list, h.ListOptions(ctx))
+	options := h.ListOptions(ctx)
+
+	// allow searching for templates specifically
+	findTemplates := false
+	switch ctx.DefaultQuery(TemplateParam, "false") {
+	case "true", "1":
+		findTemplates = true
+	default:
+	}
+	predicate := libmodel.Eq("IsTemplate", findTemplates)
+	if options.Predicate != nil {
+		options.Predicate = libmodel.And(
+			options.Predicate,
+			predicate)
+	} else {
+		options.Predicate = predicate
+	}
+	err = db.List(&list, options)
 	if err != nil {
 		return
 	}
@@ -73,7 +91,7 @@ func (h VMHandler) List(ctx *gin.Context) {
 	}
 	pb := PathBuilder{DB: db}
 	for _, m := range list {
-		if m.IsTemplate {
+		if m.IsTemplate && !findTemplates {
 			log.Info(
 				"Skipping template VM",
 				"vmID", m.ID,

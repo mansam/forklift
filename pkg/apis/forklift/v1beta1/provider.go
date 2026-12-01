@@ -101,6 +101,7 @@ const (
 	CopyApplianceNetwork      = "copyApplianceNetwork"
 	CopyApplianceNbdSsl       = "copyApplianceNbdSsl"
 	CopyApplianceResourcePool = "copyApplianceResourcePool"
+	CopyApplianceHost         = "copyApplianceHost"
 )
 
 // Nutanix Prism endpoint types.

@@ -213,7 +213,48 @@ func (r *Finder) ByRef(resource interface{}, ref base.Ref) (err error) {
 		}
 		name := ref.Name
 		if name != "" {
+			params := []base.Param{
+				{
+					Key:   DetailParam,
+					Value: "all",
+				},
+				{
+					Key:   NameParam,
+					Value: name,
+				},
+			}
+			if ref.Type == TemplateParam {
+				params = append(params, base.Param{
+					Key:   TemplateParam,
+					Value: "true",
+				})
+			}
 			list := []VM{}
+			err = r.List(
+				&list,
+				params...)
+			if err != nil {
+				break
+			}
+			if len(list) == 0 {
+				err = liberr.Wrap(NotFoundError{Ref: ref})
+				break
+			}
+			if len(list) > 1 {
+				err = liberr.Wrap(RefNotUniqueError{Ref: ref})
+				break
+			}
+			*res = list[0]
+		}
+	case *Workload:
+		id := ref.ID
+		if id != "" {
+			err = r.Get(resource, id)
+			return
+		}
+		name := ref.Name
+		if name != "" {
+			list := []Workload{}
 			err = r.List(
 				&list,
 				base.Param{
@@ -237,7 +278,7 @@ func (r *Finder) ByRef(resource interface{}, ref base.Ref) (err error) {
 			}
 			*res = list[0]
 		}
-	case *Workload:
+	case *Folder:
 		id := ref.ID
 		if id != "" {
 			err = r.Get(resource, id)
@@ -245,7 +286,7 @@ func (r *Finder) ByRef(resource interface{}, ref base.Ref) (err error) {
 		}
 		name := ref.Name
 		if name != "" {
-			list := []Workload{}
+			list := []Folder{}
 			err = r.List(
 				&list,
 				base.Param{
@@ -330,6 +371,7 @@ func (r *Finder) Network(ref *base.Ref) (object interface{}, err error) {
 	if err == nil {
 		ref.ID = network.ID
 		ref.Name = network.Name
+		ref.Type = network.Variant
 		object = network
 	}
 
@@ -369,6 +411,25 @@ func (r *Finder) Host(ref *base.Ref) (object interface{}, err error) {
 		ref.ID = host.ID
 		ref.Name = host.Name
 		object = host
+	}
+
+	return
+}
+
+// Find folder by ref.
+// Returns the matching resource and:
+//
+//	ProviderNotSupportedErr
+//	ProviderNotReadyErr
+//	NotFoundErr
+//	RefNotUniqueErr
+func (r *Finder) Folder(ref *base.Ref) (object interface{}, err error) {
+	folder := &Folder{}
+	err = r.ByRef(folder, *ref)
+	if err == nil {
+		ref.ID = folder.ID
+		ref.Name = folder.Name
+		object = folder
 	}
 
 	return

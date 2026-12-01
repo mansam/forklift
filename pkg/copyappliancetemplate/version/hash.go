@@ -11,8 +11,8 @@ import (
 
 // Default OVF / template hardware when Spec.Resources leaves CPU or memory unset.
 const (
-	DefaultCPU       int32 = 2
-	DefaultMemoryMiB int32 = 4096
+	DefaultCPU       int = 2
+	DefaultMemoryMiB int = 4096
 )
 
 type diskHashInput struct {
@@ -22,8 +22,8 @@ type diskHashInput struct {
 
 type configHashInput struct {
 	Network   string `json:"network"`
-	CPU       int32  `json:"cpu"`
-	MemoryMiB int32  `json:"memoryMiB"`
+	CPU       int    `json:"cpu"`
+	MemoryMiB int    `json:"memoryMiB"`
 }
 
 // DiskHash fingerprints the base containerdisk image and guest customization

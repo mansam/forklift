@@ -7,8 +7,7 @@ import (
 	"github.com/vmware/govmomi/find"
 	core "k8s.io/api/core/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
-	k8slabels "k8s.io/apimachinery/pkg/labels"
-	"sigs.k8s.io/controller-runtime/pkg/client"
+	k8sclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
 	liberr "github.com/kubev2v/forklift/pkg/lib/error"
@@ -17,37 +16,16 @@ import (
 
 // Deleter removes the artifacts of a template build.
 type Deleter struct {
-	client.Client
+	k8sclient.Client
+	Labeler
 	Template *api.CopyApplianceTemplate
 }
 
 // VCenterTemplate deletes the vCenter template if it is present.
 func (r *Deleter) VCenterTemplate(ctx context.Context) (err error) {
 	cat := r.Template
-	if cat.Spec.TemplateName == "" || cat.Spec.Folder == "" {
-		return
-	}
-	// Cross-namespace deployments are rejected before creating any build artifacts.
-	if cat.Namespace != cat.Spec.Provider.Namespace && cat.Status.Template.Moref == "" && cat.Status.BuildPod == nil {
-		return
-	}
-	provider := &api.Provider{}
-	err = r.Get(ctx, client.ObjectKey{Namespace: cat.Spec.Provider.Namespace, Name: cat.Spec.Provider.Name}, provider)
-	if k8serr.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return liberr.Wrap(err)
-	}
-	secret := &core.Secret{}
-	err = r.Get(ctx, client.ObjectKey{Namespace: provider.Spec.Secret.Namespace, Name: provider.Spec.Secret.Name}, secret)
-	if k8serr.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return liberr.Wrap(err)
-	}
-	vc, err := connectProvider(ctx, provider, secret)
+
+	vc, err := connectProvider(ctx, cat.Status.Referenced.Provider, cat.Status.Referenced.ProviderSecret)
 	if err != nil {
 		return
 	}
@@ -67,10 +45,12 @@ func (r *Deleter) VCenterTemplate(ctx context.Context) (err error) {
 func (r *Deleter) BuildPods(ctx context.Context) (err error) {
 	cat := r.Template
 	list := &core.PodList{}
-	err = r.List(ctx, list, &client.ListOptions{
-		Namespace:     cat.Namespace,
-		LabelSelector: k8slabels.SelectorFromSet(map[string]string{api.LabelCopyApplianceTemplate: cat.Name}),
-	})
+	err = r.List(
+		ctx,
+		list,
+		k8sclient.InNamespace(cat.Namespace),
+		k8sclient.MatchingLabels(r.Labeler.BuildPodLabels(cat)),
+	)
 	if err != nil {
 		return liberr.Wrap(err)
 	}

@@ -109,6 +109,13 @@ type Finder interface {
 	//   NotFoundErr
 	//   RefNotUniqueErr
 	Host(ref *Ref) (interface{}, error)
+	// Find folder by ref.
+	// Returns the matching resource and:
+	//   ProviderNotSupportedErr
+	//   ProviderNotReadyErr
+	//   NotFoundErr
+	//   RefNotUniqueErr
+	Folder(ref *Ref) (interface{}, error)
 }
 
 // REST Client.
@@ -177,6 +184,13 @@ type Client interface {
 	//   NotFoundErr
 	//   RefNotUniqueErr
 	Host(ref *Ref) (interface{}, error)
+	// Find folder by ref.
+	// Returns the matching resource and:
+	//   ProviderNotSupportedErr
+	//   ProviderNotReadyErr
+	//   NotFoundErr
+	//   RefNotUniqueErr
+	Folder(ref *Ref) (interface{}, error)
 }
 
 // Web parameter.

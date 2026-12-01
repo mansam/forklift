@@ -3,23 +3,21 @@ package ovf
 import (
 	"bytes"
 	"fmt"
-	"os"
-	"path/filepath"
 	"text/template"
 
 	"github.com/kubev2v/forklift/pkg/copyappliancetemplate/version"
+	liberr "github.com/kubev2v/forklift/pkg/lib/error"
 	"github.com/vmware/govmomi/vmdk"
 )
 
 // DescriptorOptions configures OVF generation.
 type DescriptorOptions struct {
-	VMDKPath string
 	// VMDKFileName is the href for the disk file in the OVF (for streaming import).
 	VMDKFileName string
 	Name         string
 	Network      string
-	CPUs         int32
-	MemoryMiB    int32
+	CPUs         int
+	MemoryMiB    int
 	// StreamSize is the uploaded VMDK byte size for the OVF File element.
 	// When zero, size is read from VMDKPath on disk.
 	StreamSize int64
@@ -38,8 +36,8 @@ type descriptorData struct {
 	Size      int64
 	Capacity  int64
 	DiskID    string
-	CPUs      int32
-	MemoryMiB int32
+	CPUs      int
+	MemoryMiB int
 }
 
 // vCenter rejects OVF from govmomi's xml.Encoder because the Envelope lacks
@@ -128,12 +126,13 @@ const descriptorTemplate = `<?xml version="1.0" encoding="UTF-8"?>
 var parsedDescriptorTemplate = template.Must(template.New("copy-appliance-template-ovf").Parse(descriptorTemplate))
 
 // Descriptor generates a minimal OVF envelope for a stream-optimized VMDK.
-func Descriptor(opts DescriptorOptions) (string, error) {
+func Descriptor(opts DescriptorOptions) (descriptor string, err error) {
 	if opts.Name == "" {
 		return "", fmt.Errorf("name is required")
 	}
-	if opts.VMDKPath == "" && opts.DiskCapacity == 0 && opts.StreamSize == 0 {
-		return "", fmt.Errorf("vmdk path or stream size/capacity is required")
+	if opts.DiskCapacity == 0 && opts.StreamSize == 0 {
+		err = liberr.New("stream size/capacity is required")
+		return
 	}
 	if opts.Network == "" {
 		opts.Network = "VM Network"
@@ -146,23 +145,8 @@ func Descriptor(opts DescriptorOptions) (string, error) {
 	}
 
 	var size int64
-	var err error
-	if opts.VMDKPath != "" {
-		size, err = fileSize(opts.VMDKPath)
-		if err != nil && opts.StreamSize == 0 {
-			return "", err
-		}
-	}
-	if opts.StreamSize > 0 {
-		size = opts.StreamSize
-	}
+	size = opts.StreamSize
 	capacity := opts.DiskCapacity
-	if capacity == 0 && opts.VMDKPath != "" {
-		capacity, err = DiskCapacity(opts.VMDKPath)
-		if err != nil {
-			capacity = size
-		}
-	}
 	if capacity == 0 {
 		capacity = size
 	}
@@ -171,9 +155,6 @@ func Descriptor(opts DescriptorOptions) (string, error) {
 	}
 
 	vmdkName := opts.VMDKFileName
-	if vmdkName == "" && opts.VMDKPath != "" {
-		vmdkName = filepath.Base(opts.VMDKPath)
-	}
 	if vmdkName == "" {
 		vmdkName = "disk-0.vmdk"
 	}
@@ -189,18 +170,13 @@ func Descriptor(opts DescriptorOptions) (string, error) {
 		MemoryMiB: opts.MemoryMiB,
 	}
 	var buf bytes.Buffer
-	if err := parsedDescriptorTemplate.Execute(&buf, data); err != nil {
-		return "", err
-	}
-	return buf.String(), nil
-}
-
-func fileSize(path string) (int64, error) {
-	info, err := os.Stat(path)
+	err = parsedDescriptorTemplate.Execute(&buf, data)
 	if err != nil {
-		return 0, err
+		err = liberr.Wrap(err)
+		return
 	}
-	return info.Size(), nil
+	descriptor = buf.String()
+	return
 }
 
 func diskID(opts DescriptorOptions) string {

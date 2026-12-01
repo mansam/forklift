@@ -3,253 +3,135 @@ package copyappliancetemplate
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
-	"github.com/vmware/govmomi/find"
-	core "k8s.io/api/core/v1"
-	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
-	"github.com/kubev2v/forklift/pkg/copyappliancetemplate/version"
-	templatevsphere "github.com/kubev2v/forklift/pkg/copyappliancetemplate/vsphere"
+	"github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1/ref"
+	"github.com/kubev2v/forklift/pkg/controller/base"
+	"github.com/kubev2v/forklift/pkg/controller/provider/web"
 	libcnd "github.com/kubev2v/forklift/pkg/lib/condition"
-	liberr "github.com/kubev2v/forklift/pkg/lib/error"
-	libvsphere "github.com/kubev2v/forklift/pkg/lib/vsphere"
+	core "k8s.io/api/core/v1"
 )
 
-// PrepareDeployment resets the stage for a new generation or an outdated verification result.
-func (r *Reconciler) PrepareDeployment(cat *api.CopyApplianceTemplate) {
-	if cat.Status.ObservedGeneration < cat.Generation {
-		cat.Status.Stage = api.StageEnsureTemplate
-	} else if cat.Status.Stage == api.StageTemplateFinished && cat.Status.HasCondition(api.CopyApplianceChecked) {
-		cat.Status.Stage = api.StageVerifyAppliance
-	}
-	cat.Status.DeleteCondition(api.CopyApplianceChecked)
-}
+// Stages
+const (
+	StageCreateBuildPod       = "CreateBuildPod"
+	StageWaitForTemplate      = "WaitForTemplate"
+	StageCreateCheckAppliance = "CreateCheckAppliance"
+	StageComplete             = "Complete"
+)
 
-// Deploy reconciles one deployment stage using dependencies resolved by Validate.
-func (r *Reconciler) Deploy(ctx context.Context, cat *api.CopyApplianceTemplate) (err error) {
-	cat.Status.Phase = api.CopyApplianceTemplatePhaseRunning
-	cat.Status.CompletionTime = nil
-
-	switch cat.Status.Stage {
-	case "", api.StageEnsureTemplate:
-		cat.Status.Stage = api.StageEnsureTemplate
-		var wait time.Duration
-		wait, err = r.probes(cat).CleanupCheck(ctx)
-		if err != nil {
-			return err
-		}
-		if wait > 0 {
-			cat.Status.Message = "Waiting for the previous check appliance to be removed."
-			return nil
-		}
-		cat.Status.Template.DiskHash = version.DiskHash(cat.Spec, cat.Status.Referenced.SSHPublicKey)
-		cat.Status.Template.ConfigHash = version.ConfigHash(cat.Spec)
-		cat.Status.Template.BaseContainerImage = cat.Spec.BaseDisk.ContainerImage
-		cat.Status.Message = "Ensuring template prerequisites and reuse."
-		var vc *templatevsphere.Client
-		vc, err = connectProvider(ctx, cat.Status.Referenced.Provider, cat.Status.Referenced.Credentials)
-		if err != nil {
-			return
-		}
-		defer func() { _ = vc.Close(ctx) }()
-		var placement templatevsphere.Placement
-		placement, err = r.ValidatePlacement(ctx, cat, vc)
-		if err != nil {
-			return
-		}
-		if cat.Status.HasBlockerCondition() {
-			return nil
-		}
-		err = r.EnsureTemplate(ctx, cat, vc, placement)
-		if err != nil {
-			r.fail(cat, err)
-			err = nil
-		}
-	case api.StageBuildAndUpload:
-		err = r.BuildAndUpload(ctx, cat)
-		if err != nil {
-			r.fail(cat, err)
-			err = nil
-		}
-	case api.StageVerifyAppliance:
-		var passed bool
-		passed, err = r.Verify(ctx, cat)
-		if err != nil {
-			r.Log.Error(err, "Could not reconcile the check appliance.")
-			cat.Status.Message = fmt.Sprintf("Could not reconcile the check appliance: %s", err)
-			err = nil
-			return
-		}
-		if !passed {
-			return nil
-		}
-		cat.Status.Stage = api.StageTemplateFinished
-		cat.Status.Phase = api.CopyApplianceTemplatePhaseSucceeded
-		now := meta.Now()
-		cat.Status.CompletionTime = &now
-		cat.Status.Message = "Copy appliance template is ready."
-		cat.Status.SetCondition(libcnd.Condition{
-			Type:     libcnd.Ready,
-			Status:   libcnd.True,
-			Category: libcnd.Required,
-			Message:  cat.Status.Message,
-		})
-	default:
-		r.fail(cat, liberr.New("Unknown copy appliance template stage.", "stage", cat.Status.Stage))
+func (r *Reconciler) WaitForTemplate(cat *api.CopyApplianceTemplate) (id string, found bool, err error) {
+	inventory, err := web.NewClient(cat.Status.Referenced.Provider)
+	if err != nil {
+		return
 	}
+	templateRef := &ref.Ref{
+		Name: cat.Spec.TemplateName,
+		Type: "template",
+	}
+	_, err = inventory.VM(templateRef)
+	if err != nil {
+		if errors.As(err, &web.NotFoundError{}) {
+			err = nil
+			return
+		}
+		return
+	}
+	id = templateRef.ID
+	found = true
 	return
 }
 
-// ResolvePhaseConditions marks a deployment pending when validation blocks it.
-func (r *Reconciler) ResolvePhaseConditions(cat *api.CopyApplianceTemplate) {
-	if !cat.Status.HasBlockerCondition() || cat.Status.HasCondition(api.CopyApplianceTemplateFailed) {
-		return
+func (r *Reconciler) Deploy(ctx context.Context, cat *api.CopyApplianceTemplate) (reQ time.Duration, err error) {
+	build := Builder{
+		CopyApplianceTemplate: cat,
 	}
-	cat.Status.Phase = api.CopyApplianceTemplatePhasePending
-	cat.Status.CompletionTime = nil
-	cat.Status.Message = "Copy appliance template validation is blocked. See status conditions."
-}
-
-// EnsureTemplate reuses a matching template or prepares its replacement.
-func (r *Reconciler) EnsureTemplate(ctx context.Context, cat *api.CopyApplianceTemplate, vc *templatevsphere.Client, placement templatevsphere.Placement) (err error) {
-	ref, findErr := vc.FindVM(ctx, cat.Spec.Folder, cat.Spec.TemplateName, true)
-	var missing *find.NotFoundError
-	if findErr != nil && !errors.As(findErr, &missing) {
-		return liberr.Wrap(findErr)
+	ensure := Ensurer{
+		Client:                r.Client,
+		CopyApplianceTemplate: cat,
+		Log:                   r.Log,
 	}
-	if ref != nil {
-		var anns map[string]string
-		anns, err = vc.GetAnnotationMap(ctx, ref.VM)
+	switch cat.Status.Stage {
+	case "", StageCreateBuildPod:
+		sshKeys, kErr := NewSSHKeyPair()
+		if kErr != nil {
+			err = kErr
+			return
+		}
+		selfSignedCA, kErr := NewSelfSignedCA(ForkliftCASubjectName)
+		if kErr != nil {
+			err = kErr
+			return
+		}
+		templateSecret := build.TemplateSecret(sshKeys, selfSignedCA)
+		templateSecret, err = ensure.Secret(ctx, templateSecret)
 		if err != nil {
 			return
 		}
-		if anns[templatevsphere.DiskHashAnnotation] == cat.Status.Template.DiskHash &&
-			anns[templatevsphere.PlacementAnnotation] == placement.DiskAndNetwork() {
-			cat.Status.Template.Moref = ref.Moref
-			if anns[templatevsphere.ConfigHashAnnotation] != cat.Status.Template.ConfigHash {
-				err = r.reconfigureTemplate(ctx, cat, vc, placement, ref)
-				if err != nil {
-					return
-				}
-			}
-			cat.Status.Message = "Reusing existing vCenter template."
+		buildPodSecret := build.BuildPodSecret(templateSecret)
+		buildPodSecret, err = ensure.Secret(ctx, buildPodSecret)
+		if err != nil {
+			return
+		}
+		pod := build.BuildPod(buildPodSecret)
+		pod, err = ensure.BuildPod(ctx, pod)
+		if err != nil {
+			return
+		}
+		switch pod.Status.Phase {
+		case core.PodSucceeded:
+			cat.Status.Stage = StageWaitForTemplate
+			reQ = base.FastReQ
+		case core.PodFailed:
+			cat.Status.Stage = StageComplete
+			cat.Status.Phase = api.CopyApplianceTemplatePhaseFailed
 			cat.Status.SetCondition(libcnd.Condition{
-				Type:     api.CopyApplianceTemplateUpToDate,
+				Type:     api.CopyApplianceTemplateFailed,
+				Status:   libcnd.True,
+				Category: libcnd.Critical,
+				Reason:   api.CopyApplianceTemplateBuildPodFailed,
+			})
+		}
+	case StageWaitForTemplate:
+		id, ready, wErr := r.WaitForTemplate(cat)
+		if wErr != nil {
+			err = wErr
+			return
+		}
+		if !ready {
+			reQ = base.SlowReQ
+			return
+		}
+		cat.Status.Template.Moref = id
+		cat.Status.Stage = StageCreateCheckAppliance
+		reQ = base.FastReQ
+	case StageCreateCheckAppliance:
+		appliance := build.CheckAppliance()
+		appliance, err = ensure.CheckAppliance(ctx, appliance)
+		if err != nil {
+			return
+		}
+		if appliance.Status.IsReady() {
+			cat.Status.Stage = StageComplete
+			cat.Status.SetCondition(libcnd.Condition{
+				Type:     libcnd.Ready,
 				Status:   libcnd.True,
 				Category: libcnd.Advisory,
-				Message:  cat.Status.Message,
+				Reason:   api.CopyApplianceCheckPassed,
 			})
-			cat.Status.Stage = api.StageVerifyAppliance
-			return
+		} else if appliance.Status.Phase == api.PhaseDeployFailed {
+			cat.Status.Stage = StageComplete
+			cat.Status.SetCondition(libcnd.Condition{
+				Type:     api.CopyApplianceTemplateFailed,
+				Status:   libcnd.True,
+				Category: libcnd.Critical,
+				Reason:   api.CopyApplianceCheckFailed,
+			})
 		}
-	}
-
-	r.ValidateDatastoreCapacity(cat, placement)
-	if cat.Status.HasBlockerCondition() {
 		return
-	}
-	b := Builder{Template: cat}
-	e := Ensurer{Client: r.Client, Template: cat}
-	d := Deleter{Client: r.Client, Template: cat}
-	secret := b.CredentialsSecret(cat.Status.Referenced.Provider, cat.Status.Referenced.Credentials, placement)
-	err = e.CredentialsSecret(ctx, secret)
-	if err != nil {
-		return
-	}
-	err = d.BuildPods(ctx)
-	if err != nil {
-		return
-	}
-	if ref != nil {
-		task, destroyErr := ref.VM.Destroy(ctx)
-		if destroyErr != nil {
-			return liberr.Wrap(destroyErr)
-		}
-		err = liberr.Wrap(task.Wait(ctx))
-		if err != nil {
-			return
-		}
-	}
-	cat.Status.Stage = api.StageBuildAndUpload
-	cat.Status.Message = "Building and uploading template."
-	return
-}
-
-func (r *Reconciler) reconfigureTemplate(ctx context.Context, cat *api.CopyApplianceTemplate, vc *templatevsphere.Client, placement templatevsphere.Placement, ref *libvsphere.VMRef) (err error) {
-	b := Builder{Template: cat}
-	err = vc.ReconfigureTemplateHardware(ctx, placement, ref.VM, b.TemplateHardware())
-	if err != nil {
-		return liberr.Wrap(err)
-	}
-	err = vc.SetAnnotationMap(ctx, ref.VM, map[string]string{
-		templatevsphere.DiskHashAnnotation:           cat.Status.Template.DiskHash,
-		templatevsphere.ConfigHashAnnotation:         cat.Status.Template.ConfigHash,
-		templatevsphere.BaseContainerImageAnnotation: cat.Spec.BaseDisk.ContainerImage,
-		templatevsphere.ImportedAtAnnotation:         cat.CreationTimestamp.UTC().Format("2006-01-02T15:04:05Z"),
-	})
-	if err != nil {
-		return liberr.Wrap(err, "Stamp template", "name", ref.Name, "moref", ref.Moref)
+	case StageComplete:
+	default:
 	}
 	return
-}
-
-// BuildAndUpload ensures the build pod and records the uploaded template when the pod succeeds.
-func (r *Reconciler) BuildAndUpload(ctx context.Context, cat *api.CopyApplianceTemplate) (err error) {
-	e := Ensurer{Client: r.Client, Template: cat}
-	pod, err := e.Pod(ctx, cat.Status.Referenced.Provider.Status.CopyApplianceSSHPublicSecret)
-	if err != nil {
-		return
-	}
-	cat.Status.BuildPod = &core.ObjectReference{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name}
-	if pod.Status.Phase != core.PodSucceeded {
-		cat.Status.Message = "Waiting for copy appliance template build pod."
-		return
-	}
-
-	vc, err := connectProvider(ctx, cat.Status.Referenced.Provider, cat.Status.Referenced.Credentials)
-	if err != nil {
-		return
-	}
-	defer func() { _ = vc.Close(ctx) }()
-	ref, err := vc.FindVM(ctx, cat.Spec.Folder, cat.Spec.TemplateName, true)
-	if err != nil {
-		return liberr.Wrap(err, "Find template after build", "name", cat.Spec.TemplateName)
-	}
-	now := meta.Now()
-	cat.Status.Template.ImportedAt = &now
-	cat.Status.Template.Moref = ref.Moref
-	cat.Status.Stage = api.StageVerifyAppliance
-	cat.Status.Message = "Template uploaded."
-	return
-}
-
-func (r *Reconciler) fail(cat *api.CopyApplianceTemplate, err error) {
-	cat.Status.Phase = api.CopyApplianceTemplatePhaseFailed
-	now := meta.Now()
-	cat.Status.CompletionTime = &now
-	cat.Status.Message = fmt.Sprintf("The copy appliance template has failed. %s", err)
-	cat.Status.SetCondition(libcnd.Condition{
-		Type:     api.CopyApplianceTemplateFailed,
-		Status:   libcnd.True,
-		Category: libcnd.Critical,
-		Message:  cat.Status.Message,
-	})
-}
-
-func connectProvider(ctx context.Context, provider *api.Provider, secret *core.Secret) (*templatevsphere.Client, error) {
-	gc, err := libvsphere.ConnectProvider(
-		ctx,
-		provider.Spec.URL,
-		string(secret.Data["user"]),
-		string(secret.Data["password"]),
-		provider.Status.Fingerprint,
-		secret,
-	)
-	if err != nil {
-		return nil, err
-	}
-	return templatevsphere.NewClient(gc)
 }

@@ -1,6 +1,7 @@
 package v1beta1
 
 import (
+	"github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1/ref"
 	libcnd "github.com/kubev2v/forklift/pkg/lib/condition"
 	core "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -75,8 +76,18 @@ const (
 // itself, and that name is how an operator recognizes the VM in the vSphere
 // inventory. The controller finds it again by the moRef recorded in the status.
 type CopyApplianceSpec struct {
-	// Source provider in which the appliance VM is created.
-	Provider core.ObjectReference `json:"provider" ref:"Provider"`
+	CopyApplianceTemplate core.ObjectReference `json:"copyApplianceTemplate" ref:"CopyApplianceTemplate"`
+	VM                    ref.Ref              `json:"vm"`
+	// Canonical inventory path of the target datastore.
+	// +kubebuilder:validation:Pattern=`^/[^/].*`
+	Datastore ref.Ref `json:"datastore"`
+	// Absolute vSphere VM inventory path, such as /Datacenter/vm or /Datacenter/vm/Migration.
+	// +kubebuilder:validation:Pattern=`^/[^/].*`
+	Folder ref.Ref `json:"folder"`
+	//
+	Host ref.Ref `json:"host"`
+	//
+	ResourcePool ref.Ref `json:"resourcePool"`
 	// Secret holding everything the controller reaches the appliance with.
 	// Name is required; Namespace defaults to the CopyAppliance namespace.
 	//
@@ -91,42 +102,13 @@ type CopyApplianceSpec struct {
 	//
 	// Server cert is minted at setup with DNS SAN "nbd-server" and an IP SAN for
 	// the guest address (nbds://). CA key stays in this secret for that mint.
-	Secret core.ObjectReference `json:"secret" ref:"Secret"`
-	// Fully qualified pull spec for the container image loaded into the
-	// appliance's podman store. A setup pod reads the image and streams it to
-	// the appliance over SSH, so the appliance needs no registry access of its
-	// own. The pod carries no credential, so the image has to be readable
-	// without one.
-	// +kubebuilder:validation:MinLength=1
-	ContainerImage string `json:"containerImage"`
-	// Datacenter in which the appliance VM is created.
-	// +optional
-	Datacenter string `json:"datacenter,omitempty"`
-	// Datastore that holds the appliance VM home directory.
-	Datastore string `json:"datastore"`
-	// Resource pool in which the appliance VM is created.
-	// +kubebuilder:validation:MinLength=1
-	ResourcePool string `json:"resourcePool"`
-	// Inventory folder in which the appliance VM is created.
-	Folder string `json:"folder"`
-	// Disks to attach to the appliance VM for export. Each entry names an
-	// existing VMDK and carries the VMware identifiers needed to correlate
-	// guest exports with source inventory. Empty means disks should be
-	// detached (release); non-empty means they should be attached and
-	// exporting. Changing the set while terminal re-enters the export
-	// itinerary.
+
 	// Capped so that the root disk plus the attached disks fit within the
 	// four SCSI controllers vSphere permits per VM (4 x 15 addressable
 	// units = 60 disks).
 	// +kubebuilder:validation:MaxItems=59
 	// +optional
 	AttachDisks []AttachedDisk `json:"attachDisks,omitempty"`
-	// Inventory path of the VM template the appliance is cloned from. The
-	// template supplies the root disk, so it must support the controller its
-	// disks are attached to, and the one network the appliance is reached on,
-	// which the clone inherits as-is.
-	// +kubebuilder:validation:MinLength=1
-	Template string `json:"template"`
 }
 
 // AttachedDisk is an existing VMDK to attach to the copy appliance.
@@ -181,6 +163,8 @@ type ApplianceExport struct {
 type CopyApplianceStatus struct {
 	// Conditions.
 	libcnd.Conditions `json:",inline"`
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 	// The managed object reference ID of the created appliance VM.
 	// +optional
 	MoRef string `json:"moRef,omitempty"`
@@ -211,6 +195,19 @@ type CopyApplianceStatus struct {
 	// waiting on. Empty when the phase has nothing outstanding.
 	// +optional
 	TaskRef string `json:"taskRef,omitempty"`
+	// Referenced contains dependencies resolved during validation and is not persisted.
+	Referenced CopyApplianceReferenced `json:"-"`
+}
+
+type CopyApplianceReferenced struct {
+	CopyApplianceTemplate *CopyApplianceTemplate
+	Provider              *Provider
+	Secret                *core.Secret
+	Folder                ref.Ref
+	Host                  ref.Ref
+	ResourcePool          ref.Ref
+	Datastore             ref.Ref
+	VM                    ref.Ref
 }
 
 // +genclient

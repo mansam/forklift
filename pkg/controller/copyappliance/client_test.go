@@ -80,7 +80,7 @@ func TestCheckInstance(t *testing.T) {
 			appliance := testAppliance()
 			appliance.Status.VCenterInstanceUUID = tc.recorded
 
-			err := testContext(appliance, tc.connected).CheckInstance()
+			err := testContext(appliance, tc.connected).MatchInstanceUUID()
 
 			if (err != nil) != tc.wantErr {
 				t.Errorf("CheckInstance = %v, want error: %v", err, tc.wantErr)
