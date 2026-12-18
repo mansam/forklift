@@ -33,6 +33,7 @@
   - [vSphere/ESXi](#vsphereesxi)
   - [SSH Method](#ssh-method)
   - [NetApp](#netapp)
+- [Refreshing vendored storage SDKs](#refreshing-vendored-storage-sdks)
 
 ## Forklift Controller
 When the feature flag `feature_copy_offload` is true (on by default), the controller
@@ -1035,3 +1036,10 @@ vserver show -vserver ${NAME_OF_SVM}
 
 Try to set a mgmt interface for the SVM and put that hostname in the STORAGE_HOSTNAME
 
+## Refreshing vendored storage SDKs
+
+Build the worker with the committed `vendor/` tree. After `go mod vendor`,
+restore the `CheckRedirect` policy in Dell `gopowerstore/api.New`,
+Dell `goscaleio/api.New` and Trident `ontap/api.NewRestClient` before each
+client's first request. Run `go test .` in this module to [verify that
+credentials stay on the configured array](storage_redirect_test.go).
