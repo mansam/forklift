@@ -124,7 +124,7 @@ func (m *Manager) Ensure(ctx context.Context, cm *core.ConfigMap, disk *core.Sec
 	}
 	defer login.client.HTTP.CloseIdleConnections()
 	if pod != nil {
-		if pod.Namespace != m.namespace || pod.Name != "populate-"+string(record.TargetUID) || pod.UID == "" || !meta.IsControlledBy(pod, cm) || pod.DeletionTimestamp != nil || !mounted(pod, login.name) {
+		if pod.Namespace != m.namespace || pod.Name != work.WorkerName(record.TargetUID) || pod.UID == "" || !meta.IsControlledBy(pod, cm) || pod.DeletionTimestamp != nil || !mounted(pod, login.name) {
 			return "", errChanged
 		}
 	}
@@ -211,8 +211,9 @@ func (m *Manager) Ensure(ctx context.Context, cm *core.ConfigMap, disk *core.Sec
 	if errors.Is(err, flashsystem.ErrDenied) {
 		s.Annotations[denied] = login.revision
 		delete(s.Annotations, lockUntil)
-		if _, saveErr := secrets.Update(ctx, s, meta.UpdateOptions{}); saveErr != nil {
-			return "", errSession
+		_, saveErr := secrets.Update(ctx, s, meta.UpdateOptions{})
+		if saveErr != nil {
+			return "", errors.Join(err, errSession)
 		}
 		return "", err
 	}

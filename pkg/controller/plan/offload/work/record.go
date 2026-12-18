@@ -63,6 +63,9 @@ type Record struct {
 // Name returns the name of the immutable record for a target PVC.
 func Name(uid types.UID) string { return Prefix + string(uid) }
 
+// WorkerName identifies the only worker for a registered PVC.
+func WorkerName(uid types.UID) string { return "populate-" + string(uid) }
+
 // SecretName returns the protected disk credential name.
 func SecretName(uid types.UID) string { return "offload-credentials-" + string(uid) }
 

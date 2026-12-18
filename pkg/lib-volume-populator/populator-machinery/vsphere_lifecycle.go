@@ -9,6 +9,7 @@ import (
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
 	"github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1/ref"
@@ -60,14 +61,21 @@ func (r *VSphereController) ownerState(ctx context.Context, record *work.Record)
 
 func (r *VSphereController) retireWork(ctx context.Context, cm *core.ConfigMap, record *work.Record) (err error) {
 	if cm.DeletionTimestamp != nil {
+		base := cm.DeepCopy()
 		cm.Finalizers = slices.DeleteFunc(cm.Finalizers, func(f string) bool { return f == work.Finalizer })
-		return r.saveState(ctx, cm)
+		patch := client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})
+		data, patchErr := patch.Data(cm)
+		if patchErr != nil {
+			return liberr.Wrap(patchErr)
+		}
+		_, err = r.Client.CoreV1().ConfigMaps(r.Namespace).Patch(ctx, cm.Name, patch.Type(), data, meta.PatchOptions{})
+		return liberr.Wrap(err)
 	}
 	_, retire, err := r.ownerState(ctx, record)
 	if err != nil || !retire {
 		return
 	}
-	err = r.Client.CoreV1().ConfigMaps(r.Namespace).Delete(ctx, cm.Name, deleteDiskObject(cm))
+	err = r.Client.CoreV1().ConfigMaps(r.Namespace).Delete(ctx, cm.Name, buildDeleteOptions(cm))
 	if err != nil && !k8serr.IsNotFound(err) {
 		return liberr.Wrap(err)
 	}
@@ -89,13 +97,13 @@ func (r *VSphereController) retireAssociation(ctx context.Context, cm *core.Conf
 	if record.TargetUID != "" {
 		_, err = maps.Get(ctx, work.Name(record.TargetUID), meta.GetOptions{})
 		if err == nil {
-			return
+			return nil
 		}
 		if !k8serr.IsNotFound(err) {
 			return liberr.Wrap(err)
 		}
 	}
-	err = maps.Delete(ctx, cm.Name, deleteDiskObject(cm))
+	err = maps.Delete(ctx, cm.Name, buildDeleteOptions(cm))
 	if err != nil && !k8serr.IsNotFound(err) {
 		return liberr.Wrap(err)
 	}

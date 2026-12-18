@@ -81,11 +81,8 @@ func (r VSphereController) Reconcile(ctx context.Context, name string) (err erro
 	if cm.Annotations[work.AnnResult] != "" {
 		// A missing or unwritable public CR must never prevent cleanup.
 		reportErr := r.report(ctx, cm, &record)
-		err = r.cleanupDisk(ctx, cm, &record)
-		if err != nil {
-			return
-		}
-		return reportErr
+		cleanupErr := r.cleanupDisk(ctx, cm, &record)
+		return errors.Join(reportErr, cleanupErr)
 	}
 	stop, _, err := r.ownerState(ctx, &record)
 	if err != nil {
@@ -228,7 +225,7 @@ func (r VSphereController) Reconcile(ctx context.Context, name string) (err erro
 }
 
 func (r *VSphereController) reconcileWorker(ctx context.Context, cm *core.ConfigMap, record *work.Record) (err error) {
-	pod, err := r.Client.CoreV1().Pods(r.Namespace).Get(ctx, "populate-"+string(record.TargetUID), meta.GetOptions{})
+	pod, err := r.Client.CoreV1().Pods(r.Namespace).Get(ctx, work.WorkerName(record.TargetUID), meta.GetOptions{})
 	if k8serr.IsNotFound(err) {
 		// A different replica may still be waiting for the Create response.
 		reserved, _ := time.Parse(time.RFC3339, cm.Annotations[annReserved])
@@ -246,7 +243,7 @@ func (r *VSphereController) reconcileWorker(ctx context.Context, cm *core.Config
 		return liberr.Wrap(err)
 	}
 	uid := cm.Annotations[annWorkerUID]
-	if !meta.IsControlledBy(pod, cm) || pod.UID == "" || uid != "" && uid != string(pod.UID) {
+	if !matchesWorker(cm, pod) {
 		return r.recoverDisk(ctx, cm, "WorkerReplaced")
 	}
 	if uid == "" {
@@ -293,7 +290,7 @@ func (r *VSphereController) refreshSession(ctx context.Context, cm *core.ConfigM
 	if err != nil {
 		return liberr.Wrap(err)
 	}
-	err = r.Client.CoreV1().Pods(r.Namespace).Delete(ctx, pod.Name, deleteDiskObject(pod))
+	err = r.Client.CoreV1().Pods(r.Namespace).Delete(ctx, pod.Name, buildDeleteOptions(pod))
 	if err != nil && !k8serr.IsNotFound(err) {
 		return liberr.Wrap(err)
 	}
@@ -376,7 +373,7 @@ func (r *VSphereController) releaseWorker(ctx context.Context, cm *core.ConfigMa
 		return
 	}
 	prime, err := r.getPrime(ctx, cm, record)
-	if errors.Is(err, errPrimeChanged) {
+	if errors.Is(err, errPrimeChanged) || errors.Is(err, errPrimeMissing) {
 		return r.recoverDisk(ctx, cm, "PrimeChanged")
 	}
 	if err != nil {
@@ -449,7 +446,7 @@ func runtimeHost(record *work.Record) string {
 func (r *VSphereController) buildWorker(cm *core.ConfigMap, record *work.Record, prime *core.PersistentVolumeClaim, volume *VSphereVolume) *core.Pod {
 	pod := &core.Pod{
 		ObjectMeta: meta.ObjectMeta{
-			Namespace: r.Namespace, Name: "populate-" + string(record.TargetUID), OwnerReferences: workOwner(cm),
+			Namespace: r.Namespace, Name: work.WorkerName(record.TargetUID), OwnerReferences: workOwner(cm),
 			Labels: map[string]string{
 				labelSourceHost: runtimeHost(record),
 				"plan":          string(record.Plan.UID),

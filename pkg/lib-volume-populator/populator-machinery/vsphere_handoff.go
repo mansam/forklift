@@ -33,12 +33,13 @@ func (r *VSphereController) recoverDisk(ctx context.Context, cm *core.ConfigMap,
 	return liberr.New("offload disk recovery required", "reason", reason)
 }
 
+var errPrimeMissing = errors.New("offload prime missing")
 var errPrimeChanged = errors.New("offload prime identity changed")
 
 func (r *VSphereController) getPrime(ctx context.Context, cm *core.ConfigMap, record *work.Record) (prime *core.PersistentVolumeClaim, err error) {
 	prime, err = r.Client.CoreV1().PersistentVolumeClaims(r.Namespace).Get(ctx, "prime-"+string(record.TargetUID), meta.GetOptions{})
 	if k8serr.IsNotFound(err) {
-		return nil, nil
+		return nil, errPrimeMissing
 	}
 	if err != nil {
 		return nil, liberr.Wrap(err)
@@ -66,7 +67,7 @@ func (r *VSphereController) handoff(ctx context.Context, cm *core.ConfigMap, rec
 	if errors.Is(err, errPrimeChanged) {
 		return r.recoverDisk(ctx, cm, "PrimeChanged")
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, errPrimeMissing) {
 		return
 	}
 	volumes := r.Client.CoreV1().PersistentVolumes()
@@ -119,7 +120,7 @@ func (r *VSphereController) handoff(ctx context.Context, cm *core.ConfigMap, rec
 	return
 }
 
-func deleteDiskObject(obj meta.Object) meta.DeleteOptions {
+func buildDeleteOptions(obj meta.Object) meta.DeleteOptions {
 	uid, rv := obj.GetUID(), obj.GetResourceVersion()
 	return meta.DeleteOptions{Preconditions: &meta.Preconditions{UID: &uid, ResourceVersion: &rv}}
 }
@@ -133,11 +134,20 @@ func (r *VSphereController) deleteCredential(ctx context.Context, cm *core.Confi
 	if err != nil || disk.UID == "" || !meta.IsControlledBy(disk, cm) {
 		return liberr.New("could not verify protected disk credential")
 	}
-	err = secrets.Delete(ctx, disk.Name, deleteDiskObject(disk))
+	err = secrets.Delete(ctx, disk.Name, buildDeleteOptions(disk))
 	if err != nil && !k8serr.IsNotFound(err) {
 		return liberr.New("could not remove protected disk credential")
 	}
 	return nil
+}
+
+// Only a persisted worker UID can be released. Once registered, an
+// unexplained disappearance must preserve the disk for recovery.
+const annStoppedUID = "forklift.konveyor.io/offload-stopped-uid"
+
+func matchesWorker(cm *core.ConfigMap, pod *core.Pod) bool {
+	uid := cm.Annotations[annWorkerUID]
+	return meta.IsControlledBy(pod, cm) && pod.UID != "" && (uid == "" || string(pod.UID) == uid)
 }
 
 const annRetainUntil = "forklift.konveyor.io/offload-retain-until"
@@ -156,19 +166,23 @@ func (r *VSphereController) recordCopy(ctx context.Context, cm *core.ConfigMap, 
 // Wait for graceful termination before removing credentials or the prime.
 func (r *VSphereController) stopWorker(ctx context.Context, cm *core.ConfigMap, record *work.Record) (stopped, retained bool, err error) {
 	pods := r.Client.CoreV1().Pods(r.Namespace)
-	pod, err := pods.Get(ctx, "populate-"+string(record.TargetUID), meta.GetOptions{})
+	pod, err := pods.Get(ctx, work.WorkerName(record.TargetUID), meta.GetOptions{})
 	if k8serr.IsNotFound(err) {
+		uid := cm.Annotations[annWorkerUID]
+		if uid != "" && cm.Annotations[work.AnnCopyResult] == "" && cm.Annotations[annStoppedUID] != uid && cm.Annotations[annRecovery] != "WorkerLost" {
+			return false, false, r.recoverDisk(ctx, cm, "WorkerLost")
+		}
 		return true, false, nil
 	}
 	if err != nil {
 		return false, false, liberr.Wrap(err)
 	}
 	uid := cm.Annotations[annWorkerUID]
-	if !meta.IsControlledBy(pod, cm) || pod.UID == "" || uid != "" && string(pod.UID) != uid {
+	if !matchesWorker(cm, pod) {
 		if cm.Annotations[annRecovery] == "WorkerReplaced" {
 			return true, false, nil
 		}
-		return false, false, liberr.New("offload worker identity changed during cleanup")
+		return false, false, r.recoverDisk(ctx, cm, "WorkerReplaced")
 	}
 	if uid == "" {
 		cm.Annotations[annWorkerUID] = string(pod.UID)
@@ -184,7 +198,11 @@ func (r *VSphereController) stopWorker(ctx context.Context, cm *core.ConfigMap, 
 		}
 	}
 	if pod.DeletionTimestamp == nil {
-		err = pods.Delete(ctx, pod.Name, deleteDiskObject(pod))
+		err = pods.Delete(ctx, pod.Name, buildDeleteOptions(pod))
+		if err == nil && cm.Annotations[work.AnnCopyResult] == "" {
+			cm.Annotations[annStoppedUID] = uid
+			return false, false, r.saveState(ctx, cm)
+		}
 		if err != nil && !k8serr.IsNotFound(err) {
 			return false, false, liberr.Wrap(err)
 		}
@@ -203,16 +221,14 @@ func (r *VSphereController) cleanupDisk(ctx context.Context, cm *core.ConfigMap,
 	}
 	_, err = r.Client.CoreV1().Secrets(r.Namespace).Get(ctx, work.SecretName(record.TargetUID), meta.GetOptions{})
 	if err == nil {
-		return
+		return nil
 	}
 	if !k8serr.IsNotFound(err) {
 		return liberr.New("could not verify disk credential removal")
 	}
 	prime, err := r.getPrime(ctx, cm, record)
-	if err != nil {
-		return
-	}
-	if prime == nil {
+	if errors.Is(err, errPrimeMissing) {
+		err = nil
 		if cm.Annotations[work.AnnCleaned] == "" {
 			cm.Annotations[work.AnnCleaned] = "true"
 			return r.saveState(ctx, cm)
@@ -222,13 +238,16 @@ func (r *VSphereController) cleanupDisk(ctx context.Context, cm *core.ConfigMap,
 		}
 		return r.retireWork(ctx, cm, record)
 	}
+	if err != nil {
+		return
+	}
 	pods := r.Client.CoreV1().Pods(r.Namespace)
 	binder, err := pods.Get(ctx, "bind-"+string(prime.UID), meta.GetOptions{})
 	if err == nil {
 		if !meta.IsControlledBy(binder, prime) {
 			return liberr.New("prime binder owner changed")
 		}
-		err = pods.Delete(ctx, binder.Name, deleteDiskObject(binder))
+		err = pods.Delete(ctx, binder.Name, buildDeleteOptions(binder))
 		if err != nil && !k8serr.IsNotFound(err) {
 			return liberr.Wrap(err)
 		}
@@ -286,7 +305,7 @@ func (r *VSphereController) cleanupDisk(ctx context.Context, cm *core.ConfigMap,
 }
 
 func (r *VSphereController) deletePrime(ctx context.Context, prime *core.PersistentVolumeClaim) (err error) {
-	err = r.Client.CoreV1().PersistentVolumeClaims(r.Namespace).Delete(ctx, prime.Name, deleteDiskObject(prime))
+	err = r.Client.CoreV1().PersistentVolumeClaims(r.Namespace).Delete(ctx, prime.Name, buildDeleteOptions(prime))
 	if err != nil && !k8serr.IsNotFound(err) {
 		return liberr.Wrap(err)
 	}

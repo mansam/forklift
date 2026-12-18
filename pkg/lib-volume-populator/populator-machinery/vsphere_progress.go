@@ -100,7 +100,7 @@ func (r *VSphereController) report(ctx context.Context, cm *core.ConfigMap, reco
 	source := &api.VSphereXcopyVolumePopulator{}
 	err = r.Sources.Get(ctx, record.Target, source)
 	if err != nil {
-		return client.IgnoreNotFound(err)
+		return liberr.Wrap(client.IgnoreNotFound(err))
 	}
 	if record.ValidateDataSource(source) != nil || source.Status == status {
 		return

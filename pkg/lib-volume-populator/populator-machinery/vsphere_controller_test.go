@@ -277,6 +277,23 @@ var _ = Describe("vSphere work reconciliation", func() {
 		Expect(secrets.Items[0].UID).To(Equal(other.UID))
 		Expect(pv().Spec.ClaimRef.UID).To(Equal(types.UID("prime")))
 	})
+	It("preserves a bound prime when cancellation arrives during an unobserved worker loss", func() {
+		install()
+		bind()
+		reconcile()
+		Expect(kube.CoreV1().Pods(namespace).Delete(ctx, "populate-target", meta.DeleteOptions{})).To(Succeed())
+		Expect(c.Sources.Delete(ctx, &api.Migration{ObjectMeta: meta.ObjectMeta{Namespace: "plans", Name: "migration"}})).To(Succeed())
+		restarted := c
+		restarted.Paused = true
+		for range 8 {
+			_ = restarted.Reconcile(ctx, cm.Name)
+		}
+		Expect(liveWork().Annotations).To(HaveKeyWithValue(work.AnnResult, work.Recovery))
+		_, err := kube.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, "prime-target", meta.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		_, err = kube.CoreV1().Secrets(namespace).Get(ctx, disk.Name, meta.GetOptions{})
+		Expect(k8serr.IsNotFound(err)).To(BeTrue())
+	})
 	DescribeTable("reports recovery without replay or handing a different claim the copy", func(mode string) {
 		install()
 		bind()
@@ -337,6 +354,32 @@ var _ = Describe("vSphere work reconciliation", func() {
 		Entry("prime replacement", "prime"),
 		Entry("data source deletion after copy", "source"),
 	)
+	It("retries a finalizer conflict without overriding unrelated finalizers", func() {
+		install()
+		maps := kube.CoreV1().ConfigMaps(namespace)
+		now := meta.Now()
+		cm.DeletionTimestamp = &now
+		cm.Annotations = map[string]string{work.AnnResult: work.Canceled, work.AnnCleaned: "true"}
+		_, err := maps.Update(ctx, cm, meta.UpdateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		conflict := true
+		kube.PrependReactor("patch", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if !conflict {
+				return false, nil, nil
+			}
+			conflict = false
+			patch := action.(k8stesting.PatchAction)
+			Expect(string(patch.GetPatch())).To(MatchJSON(`{"metadata":{"resourceVersion":"1","finalizers":null}}`))
+			live := cm.DeepCopy()
+			live.ResourceVersion = "2"
+			live.Finalizers = append(live.Finalizers, "example.org/keep")
+			Expect(kube.Tracker().Update(action.GetResource(), live, namespace)).To(Succeed())
+			return true, nil, k8serr.NewConflict(core.Resource("configmaps"), cm.Name, io.ErrUnexpectedEOF)
+		})
+		Expect(c.Reconcile(ctx, cm.Name)).To(HaveOccurred())
+		reconcile()
+		Expect(liveWork().Finalizers).To(Equal([]string{"example.org/keep"}))
+	})
 	DescribeTable("recovers owner cleanup from a protected relist with dispatch paused", func(event string) {
 		install()
 		bind()
