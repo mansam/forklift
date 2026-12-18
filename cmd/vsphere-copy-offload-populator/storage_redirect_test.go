@@ -1,6 +1,8 @@
 package main_test
 
 import (
+	"encoding/pem"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"github.com/kubev2v/forklift/cmd/vsphere-copy-offload-populator/internal/ontap"
 	"github.com/kubev2v/forklift/cmd/vsphere-copy-offload-populator/internal/powerflex"
 	"github.com/kubev2v/forklift/cmd/vsphere-copy-offload-populator/internal/powerstore"
+	"github.com/kubev2v/forklift/cmd/vsphere-copy-offload-populator/internal/vantara"
 )
 
 var _ = DescribeTable("Storage SDK redirects",
@@ -47,7 +50,46 @@ var _ = DescribeTable("Storage SDK redirects",
 	}),
 	Entry("ONTAP refuses to follow the SVM discovery redirect", func(endpoint string) (err error) {
 		GinkgoT().Setenv("ONTAP_SVM", "")
-		_, err = ontap.NewNetappClonner(strings.TrimPrefix(endpoint, "https://"), "test", "example")
+		_, err = ontap.NewNetappClonner(strings.TrimPrefix(endpoint, "https://"), "test", "example", true)
 		return
 	}),
+)
+
+var _ = DescribeTable("Storage certificate verification", func(vendor string, trusted, skip bool) {
+	var authenticated atomic.Bool
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if user, password, ok := r.BasicAuth(); ok && user == "test" && password == "example" {
+			authenticated.Store(true)
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer origin.Close()
+	endpoint := origin.Listener.Addr().String()
+	ca := ""
+	if trusted {
+		ca = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: origin.Certificate().Raw}))
+	}
+	GinkgoT().Setenv("STORAGE_CA_CERT", ca)
+	switch vendor {
+	case "Vantara":
+		host, port, err := net.SplitHostPort(endpoint)
+		Expect(err).NotTo(HaveOccurred())
+		GinkgoT().Setenv("STORAGE_HOSTNAME", host)
+		GinkgoT().Setenv("STORAGE_PORT", port)
+		GinkgoT().Setenv("STORAGE_USERNAME", "test")
+		GinkgoT().Setenv("STORAGE_PASSWORD", "example")
+		_, err = vantara.NewVantaraClonner(host, "test", "example", skip)
+		Expect(err).To(HaveOccurred())
+	case "ONTAP":
+		_, err := ontap.NewNetappClonner(endpoint, "test", "example", skip)
+		Expect(err).To(HaveOccurred())
+	}
+	Expect(authenticated.Load()).To(Equal(trusted || skip))
+},
+	Entry("Vantara untrusted", "Vantara", false, false),
+	Entry("Vantara trusted", "Vantara", true, false),
+	Entry("Vantara explicit skip", "Vantara", false, true),
+	Entry("ONTAP untrusted", "ONTAP", false, false),
+	Entry("ONTAP trusted", "ONTAP", true, false),
+	Entry("ONTAP explicit skip", "ONTAP", false, true),
 )

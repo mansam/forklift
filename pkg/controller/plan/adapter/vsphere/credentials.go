@@ -85,9 +85,9 @@ func addArrayCredentials(dst, src map[string][]byte, vendor api.StorageVendorPro
 	case api.StorageVendorProductPureFlashArray:
 		keys = append(keys, "PURE_CLUSTER_PREFIX", "STORAGE_TOKEN")
 	case api.StorageVendorProductVantara:
-		keys = append(keys, "HOSTGROUP_ID_LIST", "STORAGE_ID", "STORAGE_PORT", "COPY_SPEED")
+		keys = append(keys, "STORAGE_CA_CERT", "HOSTGROUP_ID_LIST", "STORAGE_ID", "STORAGE_PORT", "COPY_SPEED")
 	case api.StorageVendorProductOntap:
-		keys = append(keys, "ONTAP_SVM")
+		keys = append(keys, "STORAGE_CA_CERT", "ONTAP_SVM")
 	case api.StorageVendorProductPowerFlex:
 		keys = append(keys, "POWERFLEX_SYSTEM_ID")
 	case api.StorageVendorProductPowerMax:

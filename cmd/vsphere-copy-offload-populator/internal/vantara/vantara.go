@@ -38,14 +38,15 @@ func (v *VantaraCloner) GetStorageArrayInfo() populator.StorageArrayInfo {
 	return v.arrayInfo
 }
 
-func NewVantaraClonner(hostname, username, password string) (VantaraCloner, error) {
+// NewVantaraClonner authenticates using the array's TLS policy.
+func NewVantaraClonner(hostname, username, password string, skipVerify bool) (VantaraCloner, error) {
 	envStorage, err := getStorageEnvVars()
 	if err != nil {
 		return VantaraCloner{}, fmt.Errorf("failed to get storage env vars: %w", err)
 	}
 
 	// Extract IP from hostname
-	decodedIP, err := extractIPAddress(envStorage["restServerIP"].(string))
+	decodedIP, err := extractIPAddress(hostname)
 	if err != nil {
 		return VantaraCloner{}, fmt.Errorf("failed to extract IP address: %w", err)
 	}
@@ -54,8 +55,7 @@ func NewVantaraClonner(hostname, username, password string) (VantaraCloner, erro
 		decodedIP,
 		envStorage["port"].(string),
 		envStorage["storageId"].(string),
-		envStorage["userID"].(string),
-		envStorage["password"].(string),
+		username, password, skipVerify,
 	)
 
 	// Establish initial connection
@@ -119,8 +119,6 @@ func getStorageEnvVars() (map[string]interface{}, error) {
 		"storageId":    os.Getenv("STORAGE_ID"),
 		"restServerIP": os.Getenv("STORAGE_HOSTNAME"),
 		"port":         os.Getenv("STORAGE_PORT"),
-		"userID":       os.Getenv("STORAGE_USERNAME"),
-		"password":     os.Getenv("STORAGE_PASSWORD"),
 		"hostGroupIds": hgids,
 		"copySpeed":    copySpeed,
 	}

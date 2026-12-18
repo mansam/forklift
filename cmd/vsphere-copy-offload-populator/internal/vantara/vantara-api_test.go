@@ -88,7 +88,7 @@ func testServerHostPort(s *httptest.Server) (string, string) {
 
 // TestNewBlockStorageAPI tests the constructor
 func TestNewBlockStorageAPI(t *testing.T) {
-	api := NewBlockStorageAPI("192.0.2.0", "8443", "storage123", "admin", "password")
+	api := NewBlockStorageAPI("192.0.2.0", "8443", "storage123", "admin", "password", true)
 
 	if api.GumIPAddr != "192.0.2.0" {
 		t.Errorf("Expected GumIPAddr=192.0.2.0, got %s", api.GumIPAddr)
@@ -138,7 +138,7 @@ func TestConnectSuccess(t *testing.T) {
 	defer server.Close()
 
 	host, port := testServerHostPort(server)
-	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password")
+	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password", true)
 	api.BaseURL = server.URL + "/ConfigurationManager/v1"
 
 	err := api.Connect()
@@ -177,7 +177,7 @@ func TestConnectReuseSession(t *testing.T) {
 	defer server.Close()
 
 	host, port := testServerHostPort(server)
-	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password")
+	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password", true)
 	api.BaseURL = server.URL + "/ConfigurationManager/v1"
 
 	// First connect
@@ -220,7 +220,7 @@ func TestDisconnect(t *testing.T) {
 	defer server.Close()
 
 	host, port := testServerHostPort(server)
-	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password")
+	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password", true)
 	api.BaseURL = server.URL + "/ConfigurationManager/v1"
 
 	// Connect first
@@ -275,7 +275,7 @@ func TestGetLdev(t *testing.T) {
 	defer server.Close()
 
 	host, port := testServerHostPort(server)
-	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password")
+	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password", true)
 	api.BaseURL = server.URL + "/ConfigurationManager/v1"
 
 	ldev, err := api.GetLdev("100")
@@ -340,7 +340,7 @@ func TestAddPath(t *testing.T) {
 	defer server.Close()
 
 	host, port := testServerHostPort(server)
-	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password")
+	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password", true)
 	api.BaseURL = server.URL + "/ConfigurationManager/v1"
 
 	err := api.AddPath("100", "CL1-A", "1")
@@ -394,7 +394,7 @@ func TestDeletePath(t *testing.T) {
 	defer server.Close()
 
 	host, port := testServerHostPort(server)
-	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password")
+	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password", true)
 	api.BaseURL = server.URL + "/ConfigurationManager/v1"
 
 	err := api.DeletePath("100", "CL1-A", "1", "0")
@@ -438,7 +438,7 @@ func TestGetPortDetails(t *testing.T) {
 	defer server.Close()
 
 	host, port := testServerHostPort(server)
-	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password")
+	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password", true)
 	api.BaseURL = server.URL + "/ConfigurationManager/v1"
 
 	portDetails, err := api.GetPortDetails()
@@ -475,7 +475,7 @@ func TestSessionExpiration(t *testing.T) {
 	defer server.Close()
 
 	host, port := testServerHostPort(server)
-	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password")
+	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password", true)
 	api.BaseURL = server.URL + "/ConfigurationManager/v1"
 
 	// Connect
@@ -575,7 +575,7 @@ func TestHTTPErrorHandling(t *testing.T) {
 	defer server.Close()
 
 	host, port := testServerHostPort(server)
-	api := NewBlockStorageAPI(host, port, "storage123", "admin", "wrongpassword")
+	api := NewBlockStorageAPI(host, port, "storage123", "admin", "wrongpassword", true)
 	api.BaseURL = server.URL + "/ConfigurationManager/v1"
 
 	err := api.Connect()
@@ -683,7 +683,7 @@ func TestCreateCloneLdev(t *testing.T) {
 	defer server.Close()
 
 	host, port := testServerHostPort(server)
-	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password")
+	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password", true)
 	api.BaseURL = server.URL + "/ConfigurationManager/v1"
 
 	err := api.CreateCloneLdev(wantGroup, wantPool, wantPvol, wantSvol, wantSpeed)
@@ -742,7 +742,7 @@ func TestGetClonePairs(t *testing.T) {
 	defer server.Close()
 
 	host, port := testServerHostPort(server)
-	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password")
+	api := NewBlockStorageAPI(host, port, "storage123", "admin", "password", true)
 	api.BaseURL = server.URL + "/ConfigurationManager/v1"
 
 	resp, err := api.GetClonePairs(wantGroup, wantPvol)

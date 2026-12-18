@@ -3,18 +3,22 @@ package vantara
 import (
 	"bytes"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
-	"regexp"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/kubev2v/forklift/cmd/vsphere-copy-offload-populator/internal/retry"
+	"github.com/kubev2v/forklift/pkg/storage/resolver"
 	"k8s.io/klog/v2"
 )
 
@@ -28,14 +32,12 @@ const lunMappingProcessingTime = time.Second
 const lunMappingRetrySpread = 20900 * time.Millisecond
 
 // extractIPAddress extracts an IP address from a URL string
-func extractIPAddress(url string) (string, error) {
-	ipRegex := `\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b`
-	r := regexp.MustCompile(ipRegex)
-	match := r.FindString(url)
-	if match == "" {
-		return "", errors.New("IP address not found")
+func extractIPAddress(address string) (string, error) {
+	endpoint, err := url.Parse(resolver.EnsureScheme(address))
+	if err != nil || endpoint.User != nil || net.ParseIP(endpoint.Hostname()).To4() == nil {
+		return "", errors.New("invalid Vantara IP address")
 	}
-	return match, nil
+	return endpoint.Hostname(), nil
 }
 
 type BlockStorageAPI struct {
@@ -56,7 +58,13 @@ type BlockStorageAPI struct {
 	isConnected      bool
 }
 
-func NewBlockStorageAPI(gumIPAddr, port, storageID, username, password string) *BlockStorageAPI {
+// NewBlockStorageAPI constructs an HTTPS client for the enrolled array.
+func NewBlockStorageAPI(gumIPAddr, port, storageID, username, password string, skipVerify bool) *BlockStorageAPI {
+	config := &tls.Config{InsecureSkipVerify: skipVerify}
+	if ca := os.Getenv("STORAGE_CA_CERT"); ca != "" && !skipVerify {
+		config.RootCAs = x509.NewCertPool()
+		config.RootCAs.AppendCertsFromPEM([]byte(ca))
+	}
 	baseURL := fmt.Sprintf("https://%s:%s/ConfigurationManager/v1", gumIPAddr, port)
 	return &BlockStorageAPI{
 		GumIPAddr:  gumIPAddr,
@@ -71,7 +79,7 @@ func NewBlockStorageAPI(gumIPAddr, port, storageID, username, password string) *
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 
 			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+				TLSClientConfig: config,
 			},
 			Timeout: 30 * time.Second,
 		},

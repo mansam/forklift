@@ -1,14 +1,12 @@
-# Secret with storage provider credentials
-The secret with the storage provider credentials must be created in the same namespace
-as the `StorageMap` object. The secret contains the following
+# Vantara array credentials
 
-## data:
+Create the array Secret in the **source Provider namespace** referenced by the StorageMap.
+Keep the vSphere login in the separate Provider Secret. Use a dedicated Host Secret for ESXi API cloning.
+
 |key|required or optional|value|
 |---|----|-----|
-|GOVMOMI_HOSTNAME|required|vSphere's API hostname, URL|
-|GOVMOMI_USERNAME|required|vSphere's API username|
-|GOVMOMI_PASSWORD|required|vSphere's API password|
-|STORAGE_HOSTNAME|required|The storage vendor api hostname, URL|
+|STORAGE_CA_CERT|optional|Trusted PEM CA bundle. The worker uses the image trust store by default.|
+|STORAGE_HOSTNAME|required|Vantara management IPv4 address|
 |STORAGE_USERNAME|required|The storage vendor api username|
 |STORAGE_PASSWORD|required|The storage vendor api password|
 |STORAGE_PORT|required|The storage vendor api port|

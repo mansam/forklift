@@ -2,6 +2,7 @@ package ontap
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"strings"
@@ -12,6 +13,8 @@ import (
 	drivers "github.com/netapp/trident/storage_drivers"
 	"github.com/netapp/trident/storage_drivers/ontap/api"
 	"k8s.io/klog/v2"
+
+	liberr "github.com/kubev2v/forklift/pkg/lib/error"
 )
 
 const OntapProviderID = "600a0980"
@@ -126,7 +129,23 @@ func (c *NetappClonner) EnsureClonnerIgroup(initiatorGroup string, adapterIds []
 	return nil, nil
 }
 
-func NewNetappClonner(hostname, username, password string) (NetappClonner, error) {
+// Trident disables verification when its base64-encoded PEM bundle is empty.
+// Use the approved CA or the Linux image's trust store.
+func loadTrustBundle() (bundle string, err error) {
+	if ca := os.Getenv("STORAGE_CA_CERT"); ca != "" {
+		return base64.StdEncoding.EncodeToString([]byte(ca)), nil
+	}
+	for _, path := range []string{"/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/certs/ca-certificates.crt"} {
+		ca, readErr := os.ReadFile(path)
+		if readErr == nil && len(ca) > 0 {
+			return base64.StdEncoding.EncodeToString(ca), nil
+		}
+	}
+	return "", liberr.New("ONTAP requires a trusted CA bundle")
+}
+
+// NewNetappClonner authenticates using the array's TLS policy.
+func NewNetappClonner(hostname, username, password string, skipVerify bool) (NetappClonner, error) {
 	log := logger.New("ontap")
 
 	// additional ontap values should be passed as env variables using prefix ONTAP_
@@ -140,6 +159,13 @@ func NewNetappClonner(hostname, username, password string) (NetappClonner, error
 		SVM:                       svm,
 	}
 
+	if !skipVerify {
+		bundle, err := loadTrustBundle()
+		if err != nil {
+			return NetappClonner{}, err
+		}
+		config.TrustedCACertificate = bundle
+	}
 	client, err := api.NewRestClientFromOntapConfig(context.TODO(), &config)
 	if err != nil {
 		log.V(2).Info("ONTAP client initialization error details", "err", err)

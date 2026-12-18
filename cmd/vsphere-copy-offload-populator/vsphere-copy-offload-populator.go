@@ -98,13 +98,13 @@ func main() {
 	product := forklift.StorageVendorProduct(storageVendor)
 	switch product {
 	case forklift.StorageVendorProductVantara:
-		sm, err := vantara.NewVantaraClonner(storageHostname, storageUsername, storagePassword)
+		sm, err := vantara.NewVantaraClonner(storageHostname, storageUsername, storagePassword, storageSkipSSLVerification == "true")
 		if err != nil {
 			klog.Fatalf("failed to initialize Vantara storage mapper with %s", err)
 		}
 		storageApi = &sm
 	case forklift.StorageVendorProductOntap:
-		sm, err := ontap.NewNetappClonner(storageHostname, storageUsername, storagePassword)
+		sm, err := ontap.NewNetappClonner(storageHostname, storageUsername, storagePassword, storageSkipSSLVerification == "true")
 		if err != nil {
 			klog.Fatalf("failed to initialize Ontap storage mapper with %s", err)
 		}
