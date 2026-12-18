@@ -35,7 +35,6 @@ import (
 	forklift "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
 
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -78,15 +77,14 @@ var (
 	kubeconfig   string
 
 	showVersion bool
-
-	clientSet *kubernetes.Clientset
 )
 
 func main() {
-	handleArgs()
+	pv := handleArgs()
 	klog.Info(version.Get())
 
 	var storageApi populator.StorageApi
+	var clientSet *kubernetes.Clientset
 	product := forklift.StorageVendorProduct(storageVendor)
 	switch product {
 	case forklift.StorageVendorProductVantara:
@@ -102,6 +100,11 @@ func main() {
 		}
 		storageApi = &sm
 	case forklift.StorageVendorProductFlashSystem:
+		var err error
+		clientSet, err = newKubeClient(masterURL, kubeconfig)
+		if err != nil {
+			klog.Fatalf("Failed to create kubernetes client: %v", err)
+		}
 		tokenCache := flashsystem.NewSecretTokenCache(clientSet, storageHostname)
 		sm, err := flashsystem.NewFlashSystemClonner(storageHostname, storageUsername, storagePassword, storageSkipSSLVerification == "true", tokenCache)
 		if err != nil {
@@ -216,11 +219,6 @@ func main() {
 		klog.Fatalf("Failed to initialize populator: %s", err)
 	}
 
-	pv, err := getPv(clientSet, targetNamespace, ownerName)
-	if err != nil {
-		klog.Fatalf("Failed to fetch the volume handle details from the target pvc %s: %s", ownerName, err)
-	}
-
 	// Get storage array info for metric labels
 	var arrayInfo populator.StorageArrayInfo
 	if infoProvider, ok := storageApi.(populator.StorageArrayInfoProvider); ok {
@@ -260,7 +258,17 @@ func main() {
 	// Record storage array info before Populate (no storageProtocol dependency).
 	copyMetrics.RecordStorageArrayInfo(storageVendor, arrayInfo)
 
-	hll := populator.NewHostLeaseLocker(clientSet)
+	var hll populator.Hostlocker
+	switch cloneMethod {
+	case string(populator.CloneMethodVIB), string(populator.CloneMethodSSH), string(populator.CloneMethodAPI):
+		if clientSet == nil {
+			clientSet, err = newKubeClient(masterURL, kubeconfig)
+			if err != nil {
+				klog.Fatalf("Failed to create lease client: %v", err)
+			}
+		}
+		hll = populator.NewHostLeaseLocker(clientSet)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -348,47 +356,12 @@ func newKubeClient(masterURL string, kubeconfig string) (*kubernetes.Clientset, 
 	return kubernetes.NewForConfig(coreCfg)
 }
 
-// getPv extract the volume handle from the PVC. To detect the volume of the said targetPVC we need
-// to locate the created volume on the PVC. There is a  chance where the volume details are listed on the
-// "prime-{ORIG_PVC_NAME}" PVC because when the controller pod is handling it, the pvc prime should be bounded
-// to popoulator pod. However it is not guarnteed to be bounded at that stage and it may take time
-func getPv(kubeClient *kubernetes.Clientset, targetNamespace, targetPVC string) (populator.PersistentVolume, error) {
-	pvc, err := kubeClient.CoreV1().PersistentVolumeClaims(targetNamespace).Get(context.Background(), targetPVC, metav1.GetOptions{})
-	if err != nil {
-		return populator.PersistentVolume{}, fmt.Errorf("failed to fetch the the target persistent volume claim %q %w", pvc.Name, err)
-	}
-	var volumeName string
-	if pvc.Spec.VolumeName != "" {
-		volumeName = pvc.Spec.VolumeName
-	} else {
-		primePVCName := "prime-" + pvc.GetUID()
-		klog.Infof("the volume name is not found on the claim %q. Trying the prime pvc %q", pvc.Name, primePVCName)
-		// try pvc with postfix "prime" that the populator copies. The prime volume is created in the namespace where the populator controller runs.
-		primePVC, err := kubeClient.CoreV1().PersistentVolumeClaims(targetNamespace).Get(context.Background(), string(primePVCName), metav1.GetOptions{})
-		if err != nil {
-			return populator.PersistentVolume{}, fmt.Errorf("failed to fetch the the target persistent volume claim %q %w", primePVC.Name, err)
-		}
-
-		if primePVC.Spec.VolumeName == "" {
-			return populator.PersistentVolume{}, fmt.Errorf("the volume name is not found on the prime volume claim %q", primePVC.Name)
-		}
-		volumeName = primePVC.Spec.VolumeName
-	}
-
-	pv, err := kubeClient.CoreV1().PersistentVolumes().Get(context.Background(), volumeName, metav1.GetOptions{})
-	if err != nil {
-		return populator.PersistentVolume{}, fmt.Errorf("failed to fetch the target volume details %w", err)
-	}
-	return populator.PersistentVolume{
-		Name:             pv.Name,
-		VolumeHandle:     pv.Spec.CSI.VolumeHandle,
-		VolumeAttributes: pv.Spec.CSI.VolumeAttributes}, nil
-}
-
-func handleArgs() {
+func handleArgs() (pv populator.PersistentVolume) {
 	klog.InitFlags(nil)
 
 	// Populator args
+	var targetVolume string
+	flag.StringVar(&targetVolume, "target-volume", "", "Base64 JSON with verified PV name, CSI handle and vendor attributes")
 	flag.StringVar(&crName, "cr-name", "", "The Custom Resouce Name")
 	flag.StringVar(&crNamespace, "cr-namespace", "", "The Custom Resouce Namespace")
 	flag.StringVar(&pvcSize, "pvc-size", "", "The size of the PVC, passed by the populator - unused")
@@ -430,16 +403,16 @@ func handleArgs() {
 		os.Exit(0)
 	}
 
-	cs, err := newKubeClient(masterURL, kubeconfig)
+	pv, err := populator.ParseTargetVolume(targetVolume)
 	if err != nil {
-		klog.Fatalf("Failed to create kubernetes client: %v", err)
+		klog.Error(err)
+		os.Exit(2)
 	}
-	clientSet = cs
 
 	missingFlags := false
 	flag.VisitAll(func(f *flag.Flag) {
 		switch f.Name {
-		case "source-vm-id", "source-vmdk", "target-pvc", "storage-vendor":
+		case "source-vm-id", "source-vmdk", "storage-vendor-product":
 			if f.Value.String() == "" {
 				missingFlags = true
 				klog.Errorf("missing value for mandatory flag --%s", f.Name)
@@ -461,6 +434,7 @@ func handleArgs() {
 	if missingFlags {
 		os.Exit(2)
 	}
+	return
 }
 
 // validateStorageAuthentication validates that either token or username/password credentials are provided

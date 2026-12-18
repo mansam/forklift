@@ -68,7 +68,7 @@ func (tc *TestCase) Run(ctx context.Context, podImage, pvcYamlPath, storageVendo
 		}
 
 		podName := fmt.Sprintf("populator-%s-%s", tc.Name, vm.NamePrefix)
-		if err := k8s.EnsurePopulatorPod(ctx, tc.ClientSet, tc.Namespace, podName, podImage, tc.Name, *vm, storageVendorProduct, pvcName); err != nil {
+		if err := k8s.EnsurePopulatorPod(ctx, tc.ClientSet, tc.Namespace, podName, podImage, tc.Name, *vm, storageVendorProduct, pvcName, tc.StorageClass); err != nil {
 			return fmt.Errorf("failed creating pod %s: %w", podName, err)
 		}
 	}
@@ -117,7 +117,7 @@ func (tc *TestCase) ensureVMs(testName string, vms []*utils.VM, downloadVmdkURL,
 			localVmdkPath = vm.LocalVmdkPath
 		}
 
-		klog.Infof("Creating VM %s with image %s, VMDK URL: %s, Local VMDK Path: %s, ISO Path: %s", vm.Name, downloadVmdkURL, localVmdkPath, isoPath)
+		klog.Infof("Creating VM %s", vm.Name)
 		remoteVmdkPath, err := vmware.CreateVM(
 			vm.Name,
 			tc.VSphereURL,

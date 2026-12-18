@@ -11,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 )
 
 // EnsureNamespace makes sure a namespace exists; if not, it creates it.
@@ -50,40 +51,6 @@ func EnsureServiceAccount(clientset *kubernetes.Clientset, namespace, saName str
 		return fmt.Errorf("failed to get ServiceAccount %q in namespace %q: %w", saName, namespace, err)
 	}
 	klog.Infof("ServiceAccount %q already exists in namespace %q", saName, namespace)
-	return nil
-}
-
-func EnsureClusterRole(clientset *kubernetes.Clientset, role *rbacv1.ClusterRole) error {
-	_, err := clientset.RbacV1().ClusterRoles().Get(context.TODO(), role.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		created, err := clientset.RbacV1().ClusterRoles().Create(context.TODO(), role, metav1.CreateOptions{})
-		if err != nil {
-			return fmt.Errorf("failed to create ClusterRole %q: %w", role.Name, err)
-		}
-		klog.Infof("ClusterRole %q created", created.Name)
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("failed to get ClusterRole %q: %w", role.Name, err)
-	}
-	klog.Infof("ClusterRole %q already exists", role.Name)
-	return nil
-}
-
-func EnsureClusterRoleBinding(clientset *kubernetes.Clientset, binding *rbacv1.ClusterRoleBinding) error {
-	_, err := clientset.RbacV1().ClusterRoleBindings().Get(context.TODO(), binding.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		created, err := clientset.RbacV1().ClusterRoleBindings().Create(context.TODO(), binding, metav1.CreateOptions{})
-		if err != nil {
-			return fmt.Errorf("failed to create ClusterRoleBinding %q: %w", binding.Name, err)
-		}
-		klog.Infof("ClusterRoleBinding %q created", created.Name)
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("failed to get ClusterRoleBinding %q: %w", binding.Name, err)
-	}
-	klog.Infof("ClusterRoleBinding %q already exists", binding.Name)
 	return nil
 }
 
@@ -156,10 +123,14 @@ func EnsurePersistentVolumeClaim(clientset *kubernetes.Clientset, namespace stri
 }
 
 // EnsurePopulatorPod creates or reapplies a populator Pod mounting its PVC.
-func EnsurePopulatorPod(ctx context.Context, clientset *kubernetes.Clientset, namespace, podName, image, testLabel string, vm utils.VM, storageVendorProduct, pvcName string) error {
+func EnsurePopulatorPod(ctx context.Context, clientset kubernetes.Interface, namespace, podName, image, testLabel string, vm utils.VM, storageVendorProduct, pvcName, storageClass string) error {
 	pods := clientset.CoreV1().Pods(namespace)
 	_, err := pods.Get(ctx, podName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
+		claim, volume, err := resolveFixtureVolume(ctx, clientset, namespace, pvcName, storageClass, storageVendorProduct, image)
+		if err != nil {
+			return err
+		}
 		mustBeDefined := false
 		pod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
@@ -169,7 +140,7 @@ func EnsurePopulatorPod(ctx context.Context, clientset *kubernetes.Clientset, na
 			},
 			Spec: corev1.PodSpec{
 				RestartPolicy:      corev1.RestartPolicyNever,
-				ServiceAccountName: "populator",
+				ServiceAccountName: WorkerServiceAccount,
 				Volumes: []corev1.Volume{
 					{Name: "target", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: pvcName}}},
 				},
@@ -177,7 +148,6 @@ func EnsurePopulatorPod(ctx context.Context, clientset *kubernetes.Clientset, na
 					Name:            "populate",
 					Image:           image,
 					ImagePullPolicy: corev1.PullAlways,
-					VolumeDevices:   []corev1.VolumeDevice{{Name: "target", DevicePath: "/dev/block"}},
 					Ports:           []corev1.ContainerPort{{Name: "metrics", ContainerPort: 8443, Protocol: corev1.ProtocolTCP}},
 					EnvFrom:         []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{corev1.LocalObjectReference{Name: "populator-secret"}, &mustBeDefined}}},
 					Args: []string{
@@ -190,11 +160,20 @@ func EnsurePopulatorPod(ctx context.Context, clientset *kubernetes.Clientset, na
 						fmt.Sprintf("--owner-name=%s", pvcName),
 						fmt.Sprintf("--secret-name=%s-secret", "notrequired"),
 						fmt.Sprintf("--pvc-size=%s", vm.Size),
-						fmt.Sprintf("--owner-uid=%s", "notrequired"),
+						fmt.Sprintf("--owner-uid=%s", claim.UID),
+						volume,
 						fmt.Sprintf("--storage-vendor-product=%s", storageVendorProduct),
 					},
 				}},
 			},
+		}
+		worker := &pod.Spec.Containers[0]
+		if ptr.Deref(claim.Spec.VolumeMode, corev1.PersistentVolumeFilesystem) == corev1.PersistentVolumeBlock {
+			worker.Env = []corev1.EnvVar{{Name: "HOST_LEASE_NAMESPACE", Value: namespace}}
+			worker.VolumeDevices = []corev1.VolumeDevice{{Name: "target", DevicePath: "/dev/block"}}
+		} else {
+			worker.VolumeMounts = []corev1.VolumeMount{{Name: "target", MountPath: "/mnt/"}}
+			pod.Spec.AutomountServiceAccountToken = ptr.To(false)
 		}
 		if _, err := pods.Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 			return fmt.Errorf("failed to create populator pod %s: %w", podName, err)

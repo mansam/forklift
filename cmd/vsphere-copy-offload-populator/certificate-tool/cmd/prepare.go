@@ -12,9 +12,9 @@ import (
 
 var prepare = &cobra.Command{
 	Use:   "prepare",
-	Short: "Creates the controller environment (deployment, clusterRole and role bindings) ",
+	Short: "Creates the certification namespace, worker identity and credentials",
 	Run: func(cmd *cobra.Command, args []string) {
-		klog.Infof("Creating controller environment...")
+		klog.Infof("Creating certification environment...")
 
 		// Use values from appConfig
 		config, err := clientcmd.BuildConfigFromFlags("", appConfig.Kubeconfig)
@@ -29,28 +29,8 @@ var prepare = &cobra.Command{
 		if err := k8s.EnsureNamespace(clientset, appConfig.TestNamespace); err != nil {
 			panic(err)
 		}
-		saName := "populator"
-		roleName := "populator"
-
-		if err := k8s.EnsureServiceAccount(clientset, appConfig.TestNamespace, saName); err != nil {
-			panic(err)
-		}
-
-		clusterRole := k8s.NewClusterRole(roleName)
-		if err := k8s.EnsureClusterRole(clientset, clusterRole); err != nil {
-			panic(err)
-		}
-
-		clusterRoleBinding := k8s.NewClusterRoleBinding(appConfig.TestNamespace, roleName, saName)
-		if err := k8s.EnsureClusterRoleBinding(clientset, clusterRoleBinding); err != nil {
-			panic(err)
-		}
-
-		klog.Infof("Controller namespace created successfully.")
-		// Redundant EnsureNamespace and EnsureServiceAccount calls. Keeping them as per original, but they are duplicates.
-		if err := k8s.EnsureNamespace(clientset, appConfig.TestNamespace); err != nil {
-			panic(err)
-		}
+		saName := k8s.WorkerServiceAccount
+		roleName := "forklift-cert-lease"
 		if err := k8s.EnsureServiceAccount(clientset, appConfig.TestNamespace, saName); err != nil {
 			panic(err)
 		}
@@ -64,9 +44,6 @@ var prepare = &cobra.Command{
 			panic(err)
 		}
 
-		if err := k8s.EnsureRole(clientset, populatorRole); err != nil {
-			panic(err)
-		}
 		klog.Infof("Ensuring secret...")
 
 		Secret := k8s.NewPopulatorSecret(
