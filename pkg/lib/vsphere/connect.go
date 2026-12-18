@@ -24,7 +24,13 @@ func Connect(ctx context.Context, rawURL, user, password, thumbprint string, ins
 	}
 	url.User = liburl.UserPassword(user, password)
 	soapClient := soap.NewClient(url, insecure)
-	soapClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	soapClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		// Preserve the default redirect limit for local SDK redirects only.
+		if len(via) >= 10 || req.URL.Scheme != url.Scheme || !strings.EqualFold(req.URL.Host, url.Host) || req.URL.User != nil {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}
 	if thumbprint != "" {
 		soapClient.SetThumbprint(url.Host, thumbprint)
 	}
