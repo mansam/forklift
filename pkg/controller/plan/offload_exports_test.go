@@ -624,6 +624,9 @@ var _ = Describe("vSphere offload credential exports", func() {
 				actual := &cdi.DataVolume{}
 				Expect(k.Destination.Get(context.TODO(), client.ObjectKeyFromObject(&dvs[0]), actual)).To(Succeed())
 				Expect(actual.Spec.Source.VDDK.SecretRef).To(Equal(dvs[0].Spec.Source.VDDK.SecretRef))
+				actual.Spec.Source.VDDK.URL = "https://unapproved.example"
+				Expect(k.Destination.Update(context.TODO(), actual)).To(Succeed())
+				Expect(k.EnsureDataVolumes(vm, dvs)).To(HaveOccurred())
 			})
 			It("refuses an importer recreated under the registered name", func() {
 				pvcs, err := k.PopulatorVolumes(vm.Ref)
@@ -773,6 +776,11 @@ var _ = Describe("vSphere offload credential exports", func() {
 				Expect(decoy.Spec.Checkpoints).To(HaveLen(1))
 				Expect(k.Destination.Get(ctx, client.ObjectKeyFromObject(actual), actual)).To(Succeed())
 				Expect(actual.Spec.Checkpoints).To(Equal([]cdi.DataVolumeCheckpoint{{Current: base}, {Current: next, Previous: "delta-1"}}))
+				replacement := &core.Secret{ObjectMeta: meta.ObjectMeta{Namespace: "target", Name: actual.Spec.Source.VDDK.SecretRef}}
+				Expect(k.Delete(ctx, replacement)).To(Succeed())
+				Expect(k.Create(ctx, replacement)).To(Succeed())
+				_, err = runner.getCheckpointVolumes(vm, dvs)
+				Expect(err).To(HaveOccurred())
 			})
 		})
 

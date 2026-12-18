@@ -2798,6 +2798,13 @@ func (r *Migration) getCheckpointVolumes(vm *plan.VMStatus, listed []cdi.DataVol
 		return
 	}
 	reader := offload.LiveReader(r.Destination.Client)
+	var importer *core.Secret
+	if len(records) > 0 {
+		importer, err = r.kubevirt.getRegisteredImporter(ctx, r.kubevirt.importerRecord(vm.Ref))
+		if err != nil {
+			return
+		}
+	}
 	registeredByFile := make(map[string]bool, len(records))
 	registeredByName := make(map[string]bool, len(records))
 	for i := range records {
@@ -2817,7 +2824,9 @@ func (r *Migration) getCheckpointVolumes(vm *plan.VMStatus, listed []cdi.DataVol
 			return nil, liberr.Wrap(err)
 		}
 		if dv.UID != owner.UID || dv.DeletionTimestamp != nil || dv.Spec.Source == nil || dv.Spec.Source.VDDK == nil ||
-			dv.Spec.Source.VDDK.BackingFile != disk.Spec.VmdkPath || dv.Spec.Source.VDDK.SecretRef != disk.Importer.Name {
+			dv.Spec.Source.VDDK.BackingFile != disk.Spec.VmdkPath || dv.Spec.Source.VDDK.SecretRef != disk.Importer.Name ||
+			disk.Importer.Name != importer.Name || dv.Spec.Source.VDDK.URL != claim.Annotations[base.AnnEndpoint] ||
+			dv.Spec.Source.VDDK.Thumbprint != claim.Annotations[base.AnnThumbprint] {
 			return nil, liberr.New("registered warm DataVolume changed")
 		}
 		registeredByFile[disk.Spec.VmdkPath] = true
