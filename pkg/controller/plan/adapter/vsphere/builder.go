@@ -181,6 +181,14 @@ type Builder struct {
 	*plancontext.Context
 	// Host CRs.
 	hosts map[string]*api.Host
+	// Use the same endpoint for the consumer and its Secret, even when the
+	// Host is reserved for workers and the consumer must use the Provider.
+	transfers map[string]transferLogin
+}
+
+type transferLogin struct {
+	host   *api.Host
+	secret *core.Secret
 }
 
 // Create DataVolume certificate configmap.
@@ -572,6 +580,10 @@ func (r *Builder) getSourceDetails(vm *model.VM, sourceSecret *core.Secret) (lib
 		return
 	}
 
+	login, selected := r.transfers[vm.ID]
+	if selected {
+		sourceSecret = login.secret
+	}
 	var sslVerify string
 	if basecontroller.GetInsecureSkipVerifyFlag(sourceSecret) {
 		sslVerify = "no_verify=1"
@@ -580,11 +592,13 @@ func (r *Builder) getSourceDetails(vm *model.VM, sourceSecret *core.Secret) (lib
 		sslVerify = "cacert=/opt/ca-bundle.crt"
 	}
 
-	if hostDef, found := r.hosts[host.ID]; found {
+	if hostDef := r.transferHost(vm.ID, host.ID); hostDef != nil {
 		// Connect through ESXi
-		var hostSecret *core.Secret
-		if hostSecret, err = r.hostSecret(hostDef); err != nil {
-			return
+		hostSecret := login.secret
+		if !selected {
+			if hostSecret, err = r.hostSecret(hostDef); err != nil {
+				return
+			}
 		}
 		libvirtURL = liburl.URL{
 			Scheme:   "esx",
@@ -660,7 +674,18 @@ func (r *Builder) Secret(vmRef ref.Ref, in, object *core.Secret) (err error) {
 	if err != nil {
 		return
 	}
-	if hostDef, found := r.hosts[hostID]; found {
+	if offload.Enabled(r.Map.Storage) {
+		login, loginErr := resolveTransferLogin(r.Context, r.hosts[hostID])
+		if loginErr != nil {
+			return loginErr
+		}
+		if r.transfers == nil {
+			r.transfers = make(map[string]transferLogin)
+		}
+		r.transfers[vmRef.ID] = login
+		in = login.secret
+		object.Data = map[string][]byte{"accessKeyId": in.Data["user"], "secretKey": in.Data["password"]}
+	} else if hostDef, found := r.hosts[hostID]; found {
 		if in, err := r.hostSecret(hostDef); err == nil {
 			object.Data = map[string][]byte{
 				"accessKeyId": in.Data["user"],
@@ -682,6 +707,41 @@ func (r *Builder) Secret(vmRef ref.Ref, in, object *core.Secret) (err error) {
 		return r.addNbdTLSCerts(object)
 	}
 	return
+}
+
+// resolveTransferLogin selects an authorized credential and its matching endpoint.
+func resolveTransferLogin(ctx *plancontext.Context, host *api.Host) (login transferLogin, err error) {
+	target := ctx.Plan.Spec.TargetNamespace
+	if host != nil {
+		key := client.ObjectKey{Namespace: host.Spec.Secret.Namespace, Name: host.Spec.Secret.Name}
+		if offload.PermitExport(ctx.Client, ctx.Plan, ctx.Migration, key, target) == nil {
+			secret := &core.Secret{}
+			if err = offload.LiveReader(ctx.Client).Get(context.TODO(), key, secret); err != nil {
+				return login, liberr.Wrap(err)
+			}
+			if err = model.CheckHostBinding(host, ctx.Source.Provider, secret, nil); err != nil {
+				return
+			}
+			if len(secret.Data["user"]) != 0 && len(secret.Data["password"]) != 0 {
+				return transferLogin{host: host, secret: secret}, nil
+			}
+		}
+	}
+	// Never fill missing Host keys from an unauthorized Provider Secret.
+	key := client.ObjectKeyFromObject(ctx.Source.Secret)
+	if err = offload.PermitExport(ctx.Client, ctx.Plan, ctx.Migration, key, target); err != nil {
+		return
+	}
+	login.secret = ctx.Source.Secret
+	return
+}
+
+// transferHost returns the Host selected for the consumer, if any.
+func (r *Builder) transferHost(vmID, hostID string) *api.Host {
+	if login, found := r.transfers[vmID]; found {
+		return login.host
+	}
+	return r.hosts[hostID]
 }
 
 // addNbdTLSCerts copies the copy appliance's NBD TLS client certs into the
@@ -968,7 +1028,7 @@ func (r *Builder) applyHostsConfig(vmRef ref.Ref, url, thumbprint string) (strin
 	if err != nil {
 		return "", "", liberr.Wrap(err)
 	}
-	if hostDef, found := r.hosts[hostID]; found {
+	if hostDef := r.transferHost(vmRef.ID, hostID); hostDef != nil {
 		hostURL := liburl.URL{
 			Scheme: "https",
 			Host:   formatHostAddress(hostDef.Spec.IpAddress),
@@ -2024,7 +2084,6 @@ func (r *Builder) PopulatorVolumes(vmRef ref.Ref, annotations map[string]string,
 				// Update DataSourceRef to point to the volume populator
 				pvc.Spec.DataSourceRef.Name = populatorName
 				diskSecretName := fmt.Sprintf("%s-%d", secretName, diskIndex)
-				pvc.Annotations[planbase.AnnSecret] = diskSecretName
 				pvcs = append(pvcs, &pvc)
 
 				migrationHost := ""
@@ -2635,15 +2694,6 @@ func (r *Builder) mergeSecrets(migrationSecret, migrationSecretNS, storageVendor
 		case "password":
 			dst.Data["STORAGE_PASSWORD"] = value
 		}
-	}
-
-	if r.Plan.IsWarm() {
-		hostsSecret := &core.Secret{}
-		if err := r.Secret(ref.Ref{ID: pvc.Labels["vmID"]}, dst, hostsSecret); err != nil {
-			return fmt.Errorf("failed to get hosts configuration for secret: %w", err)
-		}
-		dst.Data["accessKeyId"] = hostsSecret.Data["accessKeyId"]
-		dst.Data["secretKey"] = hostsSecret.Data["secretKey"]
 	}
 
 	// Always derive GOVMOMI_HOSTNAME from the provider spec, which is the

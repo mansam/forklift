@@ -10,6 +10,7 @@ import (
 	planapi "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1/plan"
 	"github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1/ref"
 	plancontext "github.com/kubev2v/forklift/pkg/controller/plan/context"
+	"github.com/kubev2v/forklift/pkg/controller/plan/offload"
 	"github.com/kubev2v/forklift/pkg/controller/plan/util"
 	model "github.com/kubev2v/forklift/pkg/controller/provider/web/vsphere"
 	liberr "github.com/kubev2v/forklift/pkg/lib/error"
@@ -621,7 +622,31 @@ func (r *Client) checkpointIDForTransfer(vmRef ref.Ref, snapshot string, hosts u
 	if strings.TrimSpace(snapshot) == "" {
 		return snapshot, nil
 	}
-	vm, err := r.getVM(vmRef, hosts)
+	var vm *object.VirtualMachine
+	var err error
+	if offload.Enabled(r.Map.Storage) {
+		// The worker's ESXi Host may be unavailable to the CDI importer.
+		// Resolve the snapshot MoRef on the endpoint used by CDI.
+		inventoryVM := &model.VM{}
+		if err = r.Source.Inventory.Find(inventoryVM, vmRef); err != nil {
+			return "", liberr.Wrap(err)
+		}
+		candidates, hostErr := hosts()
+		if hostErr != nil {
+			return "", hostErr
+		}
+		login, loginErr := resolveTransferLogin(r.Context, candidates[inventoryVM.Host])
+		if loginErr != nil {
+			return "", loginErr
+		}
+		if login.host == nil {
+			vm, err = r.virtualMachine(inventoryVM, r.client.Client)
+		} else {
+			vm, err = r.getVM(vmRef, func() (map[string]*v1beta1.Host, error) { return candidates, nil })
+		}
+	} else {
+		vm, err = r.getVM(vmRef, hosts)
+	}
 	if err != nil {
 		return "", liberr.Wrap(err)
 	}
