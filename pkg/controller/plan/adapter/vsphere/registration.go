@@ -15,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
+	planbase "github.com/kubev2v/forklift/pkg/controller/plan/adapter/base"
 	"github.com/kubev2v/forklift/pkg/controller/plan/offload"
 	"github.com/kubev2v/forklift/pkg/controller/plan/offload/work"
 	inventory "github.com/kubev2v/forklift/pkg/controller/provider/model/vsphere"
@@ -81,6 +82,9 @@ func (r *diskRegistrar) registerDisk(pvc *core.PersistentVolumeClaim, spec api.V
 		ProviderSecret:  provider,
 		ArraySecret:     client.ObjectKey{Namespace: r.Map.Storage.Spec.Provider.Source.Namespace, Name: array},
 	}
+	if importer := pvc.Annotations[planbase.AnnSecret]; importer != "" {
+		record.Importer = work.Reference{Namespace: pvc.Namespace, Name: importer}
+	}
 	if record.VolumeMode == core.PersistentVolumeBlock {
 		record.CloneMethod = directCopyMethod(disk, api.StorageVendorProduct(spec.StorageVendorProduct))
 		if record.CloneMethod == "" {
@@ -110,6 +114,10 @@ func (r *diskRegistrar) registerDisk(pvc *core.PersistentVolumeClaim, spec api.V
 		if len(hosts) != 0 && !slices.Contains(hosts, previous.Spec.MigrationHost) {
 			return liberr.New("registered migration host no longer approved")
 		}
+		if !previous.MatchesMigration(r.Migration) {
+			return liberr.New("registered offload Migration changed")
+		}
+		record.Migration = previous.Migration
 		record.Spec.MigrationHost = previous.Spec.MigrationHost
 		record.SourceHost = previous.SourceHost
 		record.NAA = previous.NAA

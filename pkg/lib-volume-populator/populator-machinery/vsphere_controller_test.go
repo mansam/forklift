@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
+	"github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1/ref"
 	"github.com/kubev2v/forklift/pkg/controller/plan/offload/session"
 	"github.com/kubev2v/forklift/pkg/controller/plan/offload/testutil"
 	"github.com/kubev2v/forklift/pkg/controller/plan/offload/work"
@@ -827,6 +828,23 @@ vsphere_xcopy_volume_populator_copy_duration_seconds{owner_uid="target",result="
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pods.Items).To(BeEmpty())
 	})
+	It("allows another VM to continue after an admitted Migration lifecycle edit", func() {
+		install()
+		bind()
+		migration := &api.Migration{}
+		key := types.NamespacedName{Namespace: "plans", Name: "migration"}
+		Expect(c.Sources.Get(ctx, key, migration)).To(Succeed())
+		// Submit the new revision through both admission handlers.
+		Expect(c.Sources.Delete(ctx, migration)).To(Succeed())
+		migration.ResourceVersion = ""
+		migration.Generation++
+		migration.Spec.Cancel = []ref.Ref{{ID: "other-vm"}}
+		Expect(testutil.Approve(c.Sources, migration, "starter")).To(Succeed())
+		reconcile()
+		worker, err := kube.CoreV1().Pods(namespace).Get(ctx, "populate-target", meta.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(worker.Spec.SchedulingGates).To(BeEmpty())
+	})
 	It("keeps the Pod gated if the StorageMap changes during worker creation", func() {
 		install()
 		bind()
@@ -956,6 +974,7 @@ vsphere_xcopy_volume_populator_copy_duration_seconds{owner_uid="target",result="
 		Expect(err).NotTo(HaveOccurred())
 		Expect(secret.Data["session.json"]).To(MatchJSON("{\"generation\":2,\"token\":\"fixture\"}"))
 		Expect(kube.CoreV1().Secrets("admin").Delete(ctx, array.Name, meta.DeleteOptions{})).To(Succeed())
+		Expect(c.Sources.Delete(ctx, array)).To(Succeed())
 		Expect(c.Reconcile(ctx, cm.Name)).To(HaveOccurred())
 		live, err := pods.List(ctx, meta.ListOptions{})
 		Expect(err).NotTo(HaveOccurred())

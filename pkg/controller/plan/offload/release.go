@@ -24,7 +24,7 @@ var pinnedImage = regexp.MustCompile("^[^@[:space:]]+@sha256:[0-9a-f]{64}$")
 func checkDeployments(ctx context.Context, c client.Reader, ns string, releaseData map[string]string) (err error) {
 	svc := &core.Service{}
 	service := settings.Lookup("OFFLOAD_API_SERVICE", "forklift-api")
-	err = getReference(ctx, c, client.ObjectKey{Namespace: ns, Name: service}, svc)
+	err = GetReference(ctx, c, client.ObjectKey{Namespace: ns, Name: service}, svc)
 	if err != nil {
 		return
 	}
@@ -38,7 +38,7 @@ func checkDeployments(ctx context.Context, c client.Reader, ns string, releaseDa
 	}
 	for _, component := range []string{"api", "plan", "populator"} {
 		dep := &apps.Deployment{}
-		err = getReference(ctx, c, client.ObjectKey{Namespace: ns, Name: releaseData[component+"Deployment"]}, dep)
+		err = GetReference(ctx, c, client.ObjectKey{Namespace: ns, Name: releaseData[component+"Deployment"]}, dep)
 		if err != nil {
 			return
 		}
@@ -99,7 +99,7 @@ func configured(env []core.EnvVar, name, value string) bool {
 
 func checkIdentity(ctx context.Context, c client.Reader, ns, target string, releaseData map[string]string) (err error) {
 	worker := &core.ServiceAccount{}
-	err = getReference(ctx, c, client.ObjectKey{Namespace: ns, Name: "forklift-populator"}, worker)
+	err = GetReference(ctx, c, client.ObjectKey{Namespace: ns, Name: "forklift-populator"}, worker)
 	if err != nil {
 		return
 	}
@@ -113,7 +113,7 @@ func checkIdentity(ctx context.Context, c client.Reader, ns, target string, rele
 		return liberr.New("offload requires a dedicated rescan Lease namespace separate from the migration target")
 	}
 	pool := &core.Namespace{}
-	err = getReference(ctx, c, client.ObjectKey{Name: name}, pool)
+	err = GetReference(ctx, c, client.ObjectKey{Name: name}, pool)
 	if err != nil {
 		return
 	}

@@ -48,7 +48,9 @@ func LiveReader(c client.Reader) client.Reader {
 // ErrUnavailable signals a retryable read failure without exposing transport details.
 var ErrUnavailable = errors.New("unable to verify offload references, retry later")
 
-func getReference(ctx context.Context, c client.Reader, k client.ObjectKey, obj client.Object) (err error) {
+// GetReference reads a live offload reference and distinguishes invalid
+// inputs from operational failures requiring a retry.
+func GetReference(ctx context.Context, c client.Reader, k client.ObjectKey, obj client.Object) (err error) {
 	err = c.Get(ctx, k, obj)
 	switch {
 	case err == nil:
@@ -64,7 +66,7 @@ func getReference(ctx context.Context, c client.Reader, k client.ObjectKey, obj 
 }
 
 func current(ctx context.Context, c client.Reader, obj, live client.Object) (err error) {
-	err = getReference(ctx, c, client.ObjectKeyFromObject(obj), live)
+	err = GetReference(ctx, c, client.ObjectKeyFromObject(obj), live)
 	if err != nil {
 		return
 	}
@@ -137,7 +139,7 @@ func verifySubjects(ctx context.Context, c client.Reader, p *api.Plan, m *api.Mi
 func LoadApprovedPlan(ctx context.Context, c client.Reader, planKey, migrationKey client.ObjectKey) (p *api.Plan, m *api.Migration, err error) {
 	p = &api.Plan{}
 	c = LiveReader(c)
-	err = getReference(ctx, c, planKey, p)
+	err = GetReference(ctx, c, planKey, p)
 	if err != nil {
 		return
 	}
@@ -154,7 +156,7 @@ func LoadApprovedPlan(ctx context.Context, c client.Reader, planKey, migrationKe
 		{key(p.Spec.Map.Storage), p.Map.Storage},
 		{key(p.Spec.Map.Network), p.Map.Network},
 	} {
-		err = getReference(ctx, c, ref.k, ref.obj)
+		err = GetReference(ctx, c, ref.k, ref.obj)
 		if err != nil {
 			return
 		}
@@ -188,7 +190,7 @@ func verifyApprovals(ctx context.Context, c client.Reader, live *api.Plan, start
 		users = append(users, starter)
 	}
 	for _, name := range credentials(live.Map.Storage) {
-		err = getReference(ctx, c, client.ObjectKey{Namespace: live.Provider.Source.Namespace, Name: name}, &core.Secret{})
+		err = GetReference(ctx, c, client.ObjectKey{Namespace: live.Provider.Source.Namespace, Name: name}, &core.Secret{})
 		if err != nil {
 			return nil, err
 		}

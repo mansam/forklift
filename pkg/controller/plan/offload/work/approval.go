@@ -8,10 +8,17 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
+	"github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1/ref"
 	"github.com/kubev2v/forklift/pkg/controller/plan/offload"
 	libcnd "github.com/kubev2v/forklift/pkg/lib/condition"
 	liberr "github.com/kubev2v/forklift/pkg/lib/error"
 )
+
+// MatchesMigration permits admitted cutover and cancellation edits for
+// other VMs. Live approval still covers the complete current Migration spec.
+func (r *Record) MatchesMigration(m *api.Migration) bool {
+	return r.Migration.UID == m.UID && r.Migration.Namespace == m.Namespace && r.Migration.Name == m.Name && !m.Spec.ResumeConversion && !m.Spec.Canceled(ref.Ref{ID: r.Spec.VmId})
+}
 
 // ValidateApproval rechecks the live authorization chain against this disk.
 // Administrator-managed credentials may be replaced at their approved names.
@@ -22,7 +29,7 @@ func (r *Record) ValidateApproval(ctx context.Context, c client.Reader) (err err
 	if err != nil {
 		return
 	}
-	if Ref(p) != r.Plan || Ref(m) != r.Migration || Ref(p.Map.Storage) != r.StorageMap ||
+	if Ref(p) != r.Plan || !r.MatchesMigration(m) || Ref(p.Map.Storage) != r.StorageMap ||
 		Ref(p.Provider.Source) != r.Source || Ref(p.Provider.Destination) != r.Destination || p.Spec.TargetNamespace != r.Target.Namespace {
 		return liberr.New("offload registration requires fresh approval")
 	}
@@ -34,9 +41,9 @@ func (r *Record) ValidateApproval(ctx context.Context, c client.Reader) (err err
 	switch r.CloneMethod {
 	case api.ESXiCloneMethodAPI:
 		host := &api.Host{}
-		err = c.Get(ctx, client.ObjectKey{Namespace: r.Host.Namespace, Name: r.Host.Name}, host)
+		err = offload.GetReference(ctx, c, client.ObjectKey{Namespace: r.Host.Namespace, Name: r.Host.Name}, host)
 		if err != nil {
-			return liberr.Wrap(err)
+			return
 		}
 		if Ref(host) != r.Host || host.DeletionTimestamp != nil || !host.Status.HasCondition(libcnd.Ready) ||
 			host.Status.ObservedGeneration != host.Generation || host.Spec.Secret.Name != r.HostSecret.Name || host.Spec.Secret.Namespace != r.HostSecret.Namespace {
@@ -48,9 +55,9 @@ func (r *Record) ValidateApproval(ctx context.Context, c client.Reader) (err err
 	}
 	for _, key := range keys {
 		s := &core.Secret{}
-		err = c.Get(ctx, key, s)
-		if err != nil || s.DeletionTimestamp != nil {
-			return liberr.New("registered offload credential unavailable")
+		err = offload.GetReference(ctx, c, key, s)
+		if err != nil {
+			return
 		}
 		if key == r.SSHPrivate || key == r.SSHPublic {
 			owner := meta.GetControllerOf(s)

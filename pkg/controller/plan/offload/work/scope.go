@@ -54,6 +54,18 @@ func (r *Scope) list(ctx context.Context, c client.Reader) (disks []disk, err er
 	return
 }
 
+// ListRecords returns protected disk identities for one migration scope.
+func (r *Scope) ListRecords(ctx context.Context, c client.Reader) (records []Record, err error) {
+	disks, err := r.list(ctx, c)
+	if err != nil {
+		return
+	}
+	for i := range disks {
+		records = append(records, disks[i].Record)
+	}
+	return
+}
+
 // Cancel requests cleanup by immutable identity. Only the populator deletes
 // execution resources and acknowledges cleanup.
 func (r *Scope) Cancel(ctx context.Context, c client.Client) (done bool, err error) {

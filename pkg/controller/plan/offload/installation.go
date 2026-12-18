@@ -32,7 +32,7 @@ func checkRelease(ctx context.Context, c client.Reader, target string) (releaseD
 		return nil, liberr.New("offload requires the controller namespace")
 	}
 	release := &core.ConfigMap{}
-	err = getReference(ctx, c, client.ObjectKey{Namespace: ns, Name: "forklift-offload-release"}, release)
+	err = GetReference(ctx, c, client.ObjectKey{Namespace: ns, Name: "forklift-offload-release"}, release)
 	if errors.Is(err, ErrUnavailable) {
 		return
 	}
@@ -50,7 +50,7 @@ func checkRelease(ctx context.Context, c client.Reader, target string) (releaseD
 		return
 	}
 	mutator := &reg.MutatingWebhookConfiguration{}
-	err = getReference(ctx, c, client.ObjectKey{Name: "forklift-api-offload"}, mutator)
+	err = GetReference(ctx, c, client.ObjectKey{Name: "forklift-api-offload"}, mutator)
 	if err != nil {
 		return
 	}
@@ -79,7 +79,7 @@ func (r revision) matches(value string) bool {
 // approvals, including objects written while enforcement was absent.
 func installation(ctx context.Context, c client.Reader) (id revision, err error) {
 	cfg := &reg.ValidatingWebhookConfiguration{}
-	err = getReference(ctx, c, client.ObjectKey{Name: "forklift-api-offload"}, cfg)
+	err = GetReference(ctx, c, client.ObjectKey{Name: "forklift-api-offload"}, cfg)
 	if err != nil {
 		return
 	}

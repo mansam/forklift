@@ -286,12 +286,14 @@ func (r *VSphereController) refreshSession(ctx context.Context, cm *core.ConfigM
 	disk, err := r.Client.CoreV1().Secrets(r.Namespace).Get(ctx, work.SecretName(record.TargetUID), meta.GetOptions{})
 	if err == nil {
 		err = record.ValidateApproval(ctx, r.Sources)
-		if err != nil {
+		if errors.Is(err, offload.ErrUnavailable) {
 			return
 		}
-		_, err = r.Sessions.Ensure(ctx, cm, disk, pod, r.Sessions.RejectedGeneration(body))
-		if !r.Sessions.IdentityChanged(err) {
-			return
+		if err == nil {
+			_, err = r.Sessions.Ensure(ctx, cm, disk, pod, r.Sessions.RejectedGeneration(body))
+			if !r.Sessions.IdentityChanged(err) {
+				return
+			}
 		}
 	} else if !k8serr.IsNotFound(err) {
 		return liberr.New("unable to verify protected FlashSystem credentials")

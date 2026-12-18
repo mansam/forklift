@@ -1306,6 +1306,13 @@ func (r *Migration) execute(vm *plan.VMStatus) (err error) {
 				}
 				for _, pvc := range pvcs {
 					owners := pvc.GetOwnerReferences()
+					if offload.Enabled(r.Map.Storage) {
+						owner := meta.GetControllerOf(pvc)
+						if owner == nil || owner.Kind != "DataVolume" || owner.Name != pvc.Name {
+							return
+						}
+						owners = []meta.OwnerReference{*owner}
+					}
 					if len(owners) < 1 {
 						r.Log.Info("no owners listed on PVC yet", "pvc", pvc.Name)
 						return
@@ -2760,6 +2767,12 @@ func (r *Migration) setDataVolumeCheckpoints(vm *plan.VMStatus) (err error) {
 	for _, disk := range disks {
 		dvs = append(dvs, *disk.DataVolume)
 	}
+	if offload.Enabled(r.Map.Storage) {
+		dvs, err = r.getCheckpointVolumes(vm, dvs)
+		if err != nil {
+			return
+		}
+	}
 	err = r.provider.SetCheckpoints(vm.Ref, vm.Warm.Precopies, dvs, vm.Phase == api.PhaseAddFinalCheckpoint, r.kubevirt.loadHosts)
 	if err != nil {
 		return
@@ -2772,6 +2785,52 @@ func (r *Migration) setDataVolumeCheckpoints(vm *plan.VMStatus) (err error) {
 		}
 	}
 
+	return
+}
+
+// Replace label matches for offloaded disks with the live DataVolumes
+// controlling the original claims. Leave other CDI transfers unchanged.
+func (r *Migration) getCheckpointVolumes(vm *plan.VMStatus, listed []cdi.DataVolume) (volumes []cdi.DataVolume, err error) {
+	ctx := context.TODO()
+	scope := work.Scope{Namespace: settings.ControllerNamespace(), Plan: r.Plan.UID, Migration: r.Migration.UID, VM: vm.ID}
+	records, err := scope.ListRecords(ctx, r.Client)
+	if err != nil {
+		return
+	}
+	reader := offload.LiveReader(r.Destination.Client)
+	registeredByFile := make(map[string]bool, len(records))
+	registeredByName := make(map[string]bool, len(records))
+	for i := range records {
+		disk := &records[i]
+		claim := &core.PersistentVolumeClaim{}
+		err = reader.Get(ctx, disk.Target, claim)
+		if err != nil {
+			return nil, liberr.Wrap(err)
+		}
+		owner := meta.GetControllerOf(claim)
+		if disk.ValidatePVC(claim) != nil || owner == nil || owner.Kind != "DataVolume" || owner.Name != claim.Name {
+			return nil, liberr.New("registered warm claim ownership changed")
+		}
+		dv := &cdi.DataVolume{}
+		err = reader.Get(ctx, disk.Target, dv)
+		if err != nil {
+			return nil, liberr.Wrap(err)
+		}
+		if dv.UID != owner.UID || dv.DeletionTimestamp != nil || dv.Spec.Source == nil || dv.Spec.Source.VDDK == nil ||
+			dv.Spec.Source.VDDK.BackingFile != disk.Spec.VmdkPath || dv.Spec.Source.VDDK.SecretRef != disk.Importer.Name {
+			return nil, liberr.New("registered warm DataVolume changed")
+		}
+		registeredByFile[disk.Spec.VmdkPath] = true
+		registeredByName[dv.Name] = true
+		volumes = append(volumes, *dv)
+	}
+	for i := range listed {
+		dv := &listed[i]
+		if registeredByName[dv.Name] || registeredByFile[r.builder.ResolveDataVolumeIdentifier(dv)] || dv.Spec.Source != nil && dv.Spec.Source.VDDK != nil && registeredByFile[dv.Spec.Source.VDDK.BackingFile] {
+			continue
+		}
+		volumes = append(volumes, *dv)
+	}
 	return
 }
 
@@ -2817,8 +2876,9 @@ func (r *Migration) updatePopulatorCopyProgress(vm *plan.VMStatus, step *plan.St
 		taskSeen[taskName] = true
 
 		if !protected {
-			if offloadInfo, offloadErr := r.builder.PopulatorOffloadInfo(pvc); offloadErr != nil {
-				r.Log.Info("Failed to get populator offload info", "pvc", pvc.Name, "error", offloadErr)
+			offloadInfo, offloadErr := r.builder.PopulatorOffloadInfo(pvc)
+			if offloadErr != nil {
+				r.Log.Error(offloadErr, "Failed to get populator offload info.", "pvc", pvc.Name)
 			} else if len(offloadInfo) > 0 {
 				if task.Annotations == nil {
 					task.Annotations = make(map[string]string)

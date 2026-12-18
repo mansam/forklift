@@ -990,8 +990,8 @@ func (r *Builder) getWarmClaim(vmID string, diskKey int32, source *cdi.DataVolum
 	}
 	var record work.Record
 	if association.DeletionTimestamp != nil || json.Unmarshal([]byte(association.Data["disk"]), &record) != nil ||
-		record.Plan != work.Ref(r.Plan) || record.Migration != disk.Migration || record.Spec.VmId != vmID || record.DiskKey != diskKey ||
-		record.Target.Namespace != r.Plan.Spec.TargetNamespace || record.Spec.VmdkPath != source.BackingFile || record.TargetUID == "" {
+		record.Plan != work.Ref(r.Plan) || !record.MatchesMigration(r.Migration) || record.Spec.VmId != vmID || record.DiskKey != diskKey ||
+		record.Importer.Name != source.SecretRef || record.Target.Namespace != r.Plan.Spec.TargetNamespace || record.Spec.VmdkPath != source.BackingFile || record.TargetUID == "" {
 		return "", liberr.New("invalid warm disk registration")
 	}
 	cm := &core.ConfigMap{}

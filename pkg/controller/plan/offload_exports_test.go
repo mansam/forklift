@@ -612,6 +612,19 @@ var _ = Describe("vSphere offload credential exports", func() {
 					"accessKeyId": []byte("esxi-user"), "secretKey": []byte("esxi-password"),
 				}))
 			})
+			It("uses the registered DataVolume despite a duplicate disk label and annotation", func() {
+				_, err := k.PopulatorVolumes(vm.Ref)
+				Expect(err).NotTo(HaveOccurred())
+				dvs, err := k.DataVolumes(vm)
+				Expect(err).NotTo(HaveOccurred())
+				duplicate := dvs[0].DeepCopy()
+				duplicate.Name = "other"
+				Expect(k.Destination.Create(context.TODO(), duplicate)).To(Succeed())
+				Expect(k.EnsureDataVolumes(vm, dvs)).To(Succeed())
+				actual := &cdi.DataVolume{}
+				Expect(k.Destination.Get(context.TODO(), client.ObjectKeyFromObject(&dvs[0]), actual)).To(Succeed())
+				Expect(actual.Spec.Source.VDDK.SecretRef).To(Equal(dvs[0].Spec.Source.VDDK.SecretRef))
+			})
 			It("refuses an importer recreated under the registered name", func() {
 				pvcs, err := k.PopulatorVolumes(vm.Ref)
 				Expect(err).NotTo(HaveOccurred())
@@ -743,10 +756,23 @@ var _ = Describe("vSphere offload credential exports", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(retry[0].Name).To(Equal(dvs[0].Name))
 				Expect(retry[0].Spec.Source.VDDK.SecretRef).To(Equal(dvs[0].Spec.Source.VDDK.SecretRef))
+				decoy := dvs[0].DeepCopy()
+				decoy.Name = "decoy"
+				Expect(k.Destination.Create(ctx, decoy)).To(Succeed())
+				actual := dvs[0].DeepCopy()
+				actual.Labels = nil
+				Expect(k.Destination.Create(ctx, actual)).To(Succeed())
+				pvc := &pvcs.Items[0]
+				pvc.OwnerReferences = []meta.OwnerReference{{Kind: "DataVolume", Name: actual.Name, UID: actual.UID, Controller: ptr.To(true)}}
+				Expect(k.Destination.Update(ctx, pvc)).To(Succeed())
 				next := snapshot("next")
 				vm.Warm.Precopies = append(vm.Warm.Precopies, planapi.Precopy{Snapshot: next})
-				Expect(provider.SetCheckpoints(vm.Ref, vm.Warm.Precopies, dvs, false, k.loadHosts)).To(Succeed())
-				Expect(dvs[0].Spec.Checkpoints).To(Equal([]cdi.DataVolumeCheckpoint{{Current: base}, {Current: next, Previous: "delta-1"}}))
+				runner := Migration{Context: k.Context, kubevirt: *k, builder: k.Builder, provider: provider}
+				Expect(runner.setDataVolumeCheckpoints(vm)).To(Succeed())
+				Expect(k.Destination.Get(ctx, client.ObjectKeyFromObject(decoy), decoy)).To(Succeed())
+				Expect(decoy.Spec.Checkpoints).To(HaveLen(1))
+				Expect(k.Destination.Get(ctx, client.ObjectKeyFromObject(actual), actual)).To(Succeed())
+				Expect(actual.Spec.Checkpoints).To(Equal([]cdi.DataVolumeCheckpoint{{Current: base}, {Current: next, Previous: "delta-1"}}))
 			})
 		})
 

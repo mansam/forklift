@@ -2373,7 +2373,7 @@ func (r *KubeVirt) ensureImporterSecret(vmRef ref.Ref) (secret *core.Secret, err
 	}
 	var existing work.Record
 	if json.Unmarshal([]byte(registration.Data["disk"]), &existing) != nil || registration.DeletionTimestamp != nil ||
-		existing.Version != record.Version || existing.Plan != record.Plan || existing.Migration != record.Migration || existing.Spec.VmId != vmRef.ID ||
+		existing.Version != record.Version || existing.Plan != record.Plan || !existing.MatchesMigration(r.Migration) || existing.Spec.VmId != vmRef.ID ||
 		existing.Importer.Namespace != desired.Namespace || existing.Importer.Name == "" || existing.Importer.UID == "" {
 		return nil, liberr.New("invalid CDI importer registration")
 	}
@@ -2464,7 +2464,19 @@ func (r *KubeVirt) EnsureDataVolumes(vm *plan.VMStatus, dataVolumes []cdi.DataVo
 	}
 
 	for _, dv := range dataVolumes {
-		if !r.isDataVolumeExistsInList(&dv, dataVolumeList) {
+		exists := r.isDataVolumeExistsInList(&dv, dataVolumeList)
+		if r.Plan.IsWarm() && offload.Enabled(r.Map.Storage) && dv.Name != "" && dv.Spec.Source != nil && dv.Spec.Source.VDDK != nil {
+			live := &cdi.DataVolume{}
+			err = offload.LiveReader(r.Destination.Client).Get(context.TODO(), client.ObjectKeyFromObject(&dv), live)
+			if err != nil && !k8serr.IsNotFound(err) {
+				return liberr.Wrap(err)
+			}
+			exists = err == nil
+			if exists && (live.DeletionTimestamp != nil || live.Spec.Source == nil || live.Spec.Source.VDDK == nil || live.Spec.Source.VDDK.BackingFile != dv.Spec.Source.VDDK.BackingFile || live.Spec.Source.VDDK.SecretRef != dv.Spec.Source.VDDK.SecretRef) {
+				return liberr.New("registered warm DataVolume inputs changed")
+			}
+		}
+		if !exists {
 			err = r.Destination.Create(context.TODO(), &dv)
 			if err != nil {
 				err = liberr.Wrap(err)
