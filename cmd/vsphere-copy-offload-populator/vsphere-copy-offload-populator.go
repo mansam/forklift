@@ -71,6 +71,7 @@ var (
 	esxiHostCACert             string
 	storageAPITimeoutSeconds   string
 	migrationHost              string
+	copyMethod                 string
 
 	// kube args
 	httpEndpoint string
@@ -237,6 +238,10 @@ func main() {
 
 	klog.InfoS("populator", "stage", "setupTracing")
 	copyCtx := p.GetCopyContext()
+	err = copyCtx.ValidateMethod(copyMethod)
+	if err != nil {
+		klog.Fatal(err)
+	}
 	var volumeSizeBytes int64
 	if q, err := resource.ParseQuantity(pvcSize); err == nil {
 		volumeSizeBytes = q.Value()
@@ -397,6 +402,7 @@ func handleArgs() (pv populator.PersistentVolume) {
 	flag.StringVar(&vsphereHostname, "vsphere-hostname", os.Getenv("GOVMOMI_HOSTNAME"), "vSphere's API hostname")
 	flag.StringVar(&vsphereUsername, "vsphere-username", os.Getenv("GOVMOMI_USERNAME"), "vSphere's API username")
 	flag.StringVar(&vspherePassword, "vsphere-password", os.Getenv("GOVMOMI_PASSWORD"), "vSphere's API password")
+	flag.StringVar(&copyMethod, "copy-method", "", "Copy method required by the protected registration")
 	flag.StringVar(&esxiCloneMethod, "esxi-clone-method", os.Getenv("ESXI_CLONE_METHOD"), "ESXi clone method: 'vib' (default), 'ssh' or 'api'")
 	flag.StringVar(&esxiHostAddress, "esxi-host-address", os.Getenv("ESXI_HOST_ADDRESS"), "SDK address of the ESXi host performing the copy. Only used by the 'api' clone method")
 	flag.StringVar(&esxiHostUsername, "esxi-host-username", os.Getenv("ESXI_HOST_USERNAME"), "Username for the ESXi host SDK. Only used by the 'api' clone method")

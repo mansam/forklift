@@ -23,7 +23,7 @@ import (
 	"github.com/kubev2v/forklift/pkg/storage/resolver"
 )
 
-func (r *Builder) readCredential(key client.ObjectKey) (secret *core.Secret, err error) {
+func (r *diskRegistrar) readCredential(key client.ObjectKey) (secret *core.Secret, err error) {
 	secret = &core.Secret{}
 	err = offload.LiveReader(r.Client).Get(context.TODO(), key, secret)
 	if err != nil || secret.DeletionTimestamp != nil {
@@ -32,7 +32,7 @@ func (r *Builder) readCredential(key client.ObjectKey) (secret *core.Secret, err
 	return
 }
 
-func (r *Builder) diskCredentials(record *work.Record) (data map[string][]byte, err error) {
+func (r *diskRegistrar) buildDiskCredentials(record *work.Record) (data map[string][]byte, err error) {
 	endpoint, err := r.offloadEndpoint()
 	if err != nil {
 		return
@@ -53,7 +53,7 @@ func (r *Builder) diskCredentials(record *work.Record) (data map[string][]byte, 
 	if ca, found := util.GetCACert(provider); found {
 		data["GOVMOMI_CA_CERT"] = ca
 	}
-	if record.CloneMethod != "" {
+	if record.RequiresLease() {
 		data["ESXI_CLONE_METHOD"] = []byte(record.CloneMethod)
 	}
 	switch record.CloneMethod {
@@ -61,7 +61,7 @@ func (r *Builder) diskCredentials(record *work.Record) (data map[string][]byte, 
 		err = r.addHostLogin(record, data)
 	case api.ESXiCloneMethodSSH:
 		err = r.addSSHKeys(record, data)
-	case api.ESXiCloneMethodVIB, "":
+	case api.ESXiCloneMethodVIB, "", string(resolver.DiskTypeRDM), string(resolver.DiskTypeVVol):
 	default:
 		return nil, liberr.New("unsupported ESXi clone method")
 	}
@@ -135,7 +135,7 @@ func addArrayCredentials(dst, src map[string][]byte, vendor api.StorageVendorPro
 
 // An administrator controls Host enrollment in the installation namespace.
 // A map alone cannot authorize a tenant-edited Host to use another login.
-func (r *Builder) addHostLogin(record *work.Record, data map[string][]byte) (err error) {
+func (r *diskRegistrar) addHostLogin(record *work.Record, data map[string][]byte) (err error) {
 	id := record.Spec.MigrationHost
 	selected := r.hosts[id]
 	if id == "" || selected == nil || selected.Namespace != settings.ControllerNamespace() || selected.Namespace != record.Source.Namespace {
@@ -182,7 +182,7 @@ func (r *Builder) addHostLogin(record *work.Record, data map[string][]byte) (err
 	return
 }
 
-func (r *Builder) addSSHKeys(record *work.Record, data map[string][]byte) (err error) {
+func (r *diskRegistrar) addSSHKeys(record *work.Record, data map[string][]byte) (err error) {
 	provider := record.Source
 	if provider.Namespace != settings.ControllerNamespace() {
 		return liberr.New("SSH cloning requires a Provider enrolled in the installation namespace")

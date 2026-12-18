@@ -698,6 +698,23 @@ vsphere_xcopy_volume_populator_copy_duration_seconds{owner_uid="target",result="
 			core.EnvVar{Name: "HOST_LEASE_DURATION_SECONDS", Value: "20"},
 		))
 	})
+	DescribeTable("runs direct block copies without a Lease token", func(method string) {
+		record.CloneMethod = method
+		delete(disk.Data, "ESXI_CLONE_METHOD")
+		install()
+		bind()
+		reconcile()
+		worker, err := kube.CoreV1().Pods(namespace).Get(ctx, "populate-target", meta.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(*worker.Spec.AutomountServiceAccountToken).To(BeFalse())
+		container := worker.Spec.Containers[0]
+		Expect(container.VolumeDevices).To(HaveLen(1))
+		for _, env := range container.Env {
+			Expect(env.Name).NotTo(HavePrefix("HOST_LEASE_"))
+		}
+		Expect(container.Args).To(ContainElement("--copy-method=" + method))
+		Expect(container.Args).NotTo(ContainElement(HavePrefix("--migration-host=")))
+	}, Entry("RDM", "rdm"), Entry("VVol", "vvol"))
 	It("schedules a delayed NFS worker on the approved node without an API token", func() {
 		record.Spec.PriorityClassName = ""
 		source.Spec = record.Spec

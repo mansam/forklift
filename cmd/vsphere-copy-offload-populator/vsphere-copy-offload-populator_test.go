@@ -273,3 +273,13 @@ func (leaseOnlyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 }
+
+var _ = DescribeTable("registered copy method", func(actual, expected string, supported bool) {
+	copyCtx := populator.CopyContext{CloneMethod: actual}
+	err := copyCtx.ValidateMethod(expected)
+	if supported {
+		Expect(err).NotTo(HaveOccurred())
+	} else {
+		Expect(err).To(HaveOccurred())
+	}
+}, Entry("direct VVol", "vvol", "vvol", true), Entry("XCOPY fallback after a backing change", "vib", "rdm", false), Entry("direct copy after an XCOPY registration", "rdm", "ssh", false), Entry("different direct method", "vvol", "nfs", false))

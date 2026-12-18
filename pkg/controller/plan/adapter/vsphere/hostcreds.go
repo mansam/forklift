@@ -43,7 +43,11 @@ func (r *Builder) HostIDsForCopy(vm *model.VM) ([]string, error) {
 			} else if disk.Datastore.ID != ds.ID {
 				continue
 			}
-			dedicated := mapped.OffloadPlugin.VSphereXcopyPluginConfig.DedicatedMigrationHosts
+			cfg := mapped.OffloadPlugin.VSphereXcopyPluginConfig
+			if directCopyMethod(disk, cfg.StorageVendorProduct) != "" {
+				continue
+			}
+			dedicated := cfg.DedicatedMigrationHosts
 			if len(dedicated) == 0 {
 				hosts[vm.Host] = true
 			} else {

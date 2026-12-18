@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+
+	liberr "github.com/kubev2v/forklift/pkg/lib/error"
 )
 
 // CopyContext describes how the copy is performed (for metric labels).
@@ -21,6 +23,15 @@ type CopyContext struct {
 	// SourceDiskDatastoreAllocatedBytes is datastore footprint (layoutEx diskExtent sizes) when known.
 	// Thin VMFS: approximates allocated blocks; not guest OS used space. 0 if unavailable (VVol/RDM/NFS limits).
 	SourceDiskDatastoreAllocatedBytes int64
+}
+
+// ValidateMethod prevents a backing change or disabled direct method from
+// switching a managed worker to a different credential or lock requirement.
+func (c *CopyContext) ValidateMethod(expected string) (err error) {
+	if expected != "" && c.CloneMethod != expected {
+		return liberr.New("detected copy method differs from the protected registration")
+	}
+	return
 }
 
 type Populator interface {

@@ -1747,8 +1747,8 @@ func (r *Builder) SupportsVolumePopulators() bool {
 	return false
 }
 
-// PopulatorVolumes creates PVC in case the their are needed for the disks
-// in context, and according to the offload plugin configuration in the StorageMap
+// PopulatorVolumes registers the approved disks and their created claim
+// and data source identities before publishing protected worker credentials.
 func (r *Builder) PopulatorVolumes(vmRef ref.Ref, annotations map[string]string, _ string) (pvcs []*core.PersistentVolumeClaim, err error) {
 	if err = r.ValidateOffload(); err != nil {
 		return
@@ -1988,7 +1988,7 @@ func (r *Builder) PopulatorVolumes(vmRef ref.Ref, annotations map[string]string,
 					}
 				}
 
-				// Update DataSourceRef to point to the volume populator
+				// Register both created UIDs before publishing protected credentials.
 				pvc.Spec.DataSourceRef.Name = populatorName
 				spec := api.VSphereXcopyVolumePopulatorSpec{
 					VmId:                 vmRef.ID,
@@ -1996,7 +1996,8 @@ func (r *Builder) PopulatorVolumes(vmRef ref.Ref, annotations map[string]string,
 					StorageVendorProduct: string(storageVendorProduct),
 					PriorityClassName:    priorityClassName,
 				}
-				err = r.registerDisk(&pvc, spec, storageVendorSecretRef, disk.Key, migrationHosts)
+				registrar := diskRegistrar{Builder: r}
+				err = registrar.registerDisk(&pvc, spec, storageVendorSecretRef, disk, migrationHosts)
 				if err != nil {
 					return nil, err
 				}

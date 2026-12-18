@@ -374,10 +374,11 @@ func (r *VSphereController) releaseWorker(ctx context.Context, cm *core.ConfigMa
 	if pod.UID == "" || pod.DeletionTimestamp != nil || !meta.IsControlledBy(pod, cm) || string(pod.UID) != cm.Annotations[annWorkerUID] {
 		return liberr.New("unregistered protected worker")
 	}
-	block := record.VolumeMode == core.PersistentVolumeBlock
-	if pod.Spec.ServiceAccountName != VSphereWorkerServiceAccount || ptr.Deref(pod.Spec.AutomountServiceAccountToken, !block) != block ||
+	lease := record.RequiresLease()
+	if pod.Spec.ServiceAccountName != VSphereWorkerServiceAccount || ptr.Deref(pod.Spec.AutomountServiceAccountToken, !lease) != lease ||
 		len(pod.Spec.Containers) != 1 || len(pod.Spec.InitContainers) > 0 || pod.Spec.Containers[0].Image != r.Image ||
-		block && !slices.Contains(pod.Spec.Containers[0].Env, core.EnvVar{Name: settings.HostLeaseNamespace, Value: r.LeaseNamespace}) {
+		record.CopyMethod() == "" || !slices.Contains(pod.Spec.Containers[0].Args, "--copy-method="+record.CopyMethod()) ||
+		lease && !slices.Contains(pod.Spec.Containers[0].Env, core.EnvVar{Name: settings.HostLeaseNamespace, Value: r.LeaseNamespace}) {
 		return liberr.New("protected worker does not match the configured identity, image or Lease namespace")
 	}
 	err = offload.RequireWorkerReady(ctx, r.Sources, r.Namespace, record.Target.Namespace, r.Image, r.LeaseNamespace)
@@ -475,7 +476,7 @@ func (r *VSphereController) buildWorker(cm *core.ConfigMap, record *work.Record,
 	pod.Spec.SchedulingGates = []core.PodSchedulingGate{{Name: workerGate}}
 	pod.Spec.ServiceAccountName = VSphereWorkerServiceAccount
 	block := record.VolumeMode == core.PersistentVolumeBlock
-	pod.Spec.AutomountServiceAccountToken = ptr.To(block)
+	pod.Spec.AutomountServiceAccountToken = ptr.To(record.RequiresLease())
 	pod.Spec.EnableServiceLinks = ptr.To(false)
 	pod.Spec.PriorityClassName = record.Spec.PriorityClassName
 	worker := &pod.Spec.Containers[0]
@@ -488,17 +489,19 @@ func (r *VSphereController) buildWorker(cm *core.ConfigMap, record *work.Record,
 		"--cr-name=" + record.Target.Name, "--cr-namespace=" + record.Target.Namespace,
 		"--owner-name=" + record.Target.Name, "--owner-uid=" + string(record.TargetUID),
 		"--storage-vendor-product=" + record.Spec.StorageVendorProduct,
-		"--pvc-size=" + strconv.FormatInt(record.Capacity, 10), volume.Argument,
+		"--pvc-size=" + strconv.FormatInt(record.Capacity, 10), volume.Argument, "--copy-method=" + record.CopyMethod(),
 	}
 	if block {
-		worker.Args = append(worker.Args, "--migration-host="+runtimeHost(record))
 		worker.VolumeDevices = []core.VolumeDevice{{Name: populatorPodVolumeName, DevicePath: "/dev/block"}}
+	} else {
+		worker.VolumeMounts = []core.VolumeMount{{Name: populatorPodVolumeName, MountPath: "/mnt/"}}
+	}
+	if record.RequiresLease() {
+		worker.Args = append(worker.Args, "--migration-host="+runtimeHost(record))
 		worker.Env = append(worker.Env, core.EnvVar{Name: settings.HostLeaseNamespace, Value: r.LeaseNamespace})
 		if r.LeaseDuration != "" {
 			worker.Env = append(worker.Env, core.EnvVar{Name: settings.HostLeaseDurationSeconds, Value: r.LeaseDuration})
 		}
-	} else {
-		worker.VolumeMounts = []core.VolumeMount{{Name: populatorPodVolumeName, MountPath: "/mnt/"}}
 	}
 	// Kubelet expands variable references even in exec-form arguments.
 	for i, arg := range worker.Args {

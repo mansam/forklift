@@ -371,6 +371,27 @@ var _ = Describe("vSphere offload credential exports", func() {
 			})
 		})
 
+		Context("with direct array support", func() {
+			BeforeEach(func() {
+				k.Source.Provider.Spec.Settings = map[string]string{api.ESXiCloneMethod: api.ESXiCloneMethodAPI}
+				Expect(k.Update(context.TODO(), k.Source.Provider)).To(Succeed())
+			})
+			DescribeTable("registers the direct method without ESXi credentials", func(method string) {
+				disk := &k.Source.Inventory.(*offloadInventory).vm.Disks[0]
+				if method == "vvol" {
+					disk.VVolID = "vvol:sample"
+				} else {
+					disk.RDM = true
+				}
+				pvcs, err := k.PopulatorVolumes(vm.Ref)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(writes).To(HaveLen(1))
+				Expect(writes[0].Data).NotTo(Or(HaveKey("ESXI_CLONE_METHOD"), HaveKey("ESXI_HOST_PASSWORD"), HaveKey("SSH_PRIVATE_KEY")))
+				cm := &core.ConfigMap{}
+				Expect(k.Get(context.TODO(), client.ObjectKey{Namespace: "installation", Name: "offload-work-" + string(pvcs[0].UID)}, cm)).To(Succeed())
+				Expect(cm.Data["work"]).To(ContainSubstring(`"CloneMethod":"` + method + `"`))
+			}, Entry("VVol", "vvol"), Entry("RDM", "rdm"))
+		})
 		Context("when SSH enrollment cannot be confirmed", func() {
 			BeforeEach(func() {
 				k.Source.Provider.Spec.Settings = map[string]string{api.ESXiCloneMethod: api.ESXiCloneMethodSSH}

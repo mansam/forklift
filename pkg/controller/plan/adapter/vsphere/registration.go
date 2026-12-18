@@ -17,11 +17,35 @@ import (
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
 	"github.com/kubev2v/forklift/pkg/controller/plan/offload"
 	"github.com/kubev2v/forklift/pkg/controller/plan/offload/work"
+	inventory "github.com/kubev2v/forklift/pkg/controller/provider/model/vsphere"
 	liberr "github.com/kubev2v/forklift/pkg/lib/error"
 	"github.com/kubev2v/forklift/pkg/settings"
+	"github.com/kubev2v/forklift/pkg/storage/resolver"
 )
 
-func (r *Builder) registerDisk(pvc *core.PersistentVolumeClaim, spec api.VSphereXcopyVolumePopulatorSpec, array string, diskKey int32, hosts []string) (err error) {
+type diskRegistrar struct {
+	*Builder
+}
+
+// Match the worker's direct copy capabilities using the trusted inventory.
+func directCopyMethod(disk inventory.Disk, vendor api.StorageVendorProduct) (method string) {
+	switch vendor {
+	case api.StorageVendorProductVantara, api.StorageVendorProductPureFlashArray, api.StorageVendorProductPrimera3Par:
+		if disk.VVolID != "" {
+			return string(resolver.DiskTypeVVol)
+		}
+		if disk.RDM {
+			return string(resolver.DiskTypeRDM)
+		}
+	case api.StorageVendorProductFlashSystem:
+		if disk.RDM {
+			return string(resolver.DiskTypeRDM)
+		}
+	}
+	return
+}
+
+func (r *diskRegistrar) registerDisk(pvc *core.PersistentVolumeClaim, spec api.VSphereXcopyVolumePopulatorSpec, array string, disk inventory.Disk, hosts []string) (err error) {
 	ctx := context.TODO()
 	namespace := settings.ControllerNamespace()
 	sc := &storage.StorageClass{}
@@ -45,7 +69,7 @@ func (r *Builder) registerDisk(pvc *core.PersistentVolumeClaim, spec api.VSphere
 		Destination:     work.Ref(r.Destination.Provider),
 		Target:          client.ObjectKeyFromObject(pvc),
 		Spec:            spec,
-		DiskKey:         diskKey,
+		DiskKey:         disk.Key,
 		SourceHost:      pvc.Labels[api.LabelSourceHost],
 		NAA:             pvc.Labels[TemplateNAALabel],
 		StorageClass:    sc.Name,
@@ -58,7 +82,12 @@ func (r *Builder) registerDisk(pvc *core.PersistentVolumeClaim, spec api.VSphere
 		ArraySecret:     client.ObjectKey{Namespace: r.Map.Storage.Spec.Provider.Source.Namespace, Name: array},
 	}
 	if record.VolumeMode == core.PersistentVolumeBlock {
-		record.CloneMethod = r.esxiCloneMethod()
+		record.CloneMethod = directCopyMethod(disk, api.StorageVendorProduct(spec.StorageVendorProduct))
+		if record.CloneMethod == "" {
+			record.CloneMethod = r.esxiCloneMethod()
+		} else {
+			hosts = nil
+		}
 	}
 	// The association is independent of the target name. Persist the host
 	// before creating the PVC and each UID before the next create.
@@ -86,7 +115,7 @@ func (r *Builder) registerDisk(pvc *core.PersistentVolumeClaim, spec api.VSphere
 		record.NAA = previous.NAA
 		record.TargetUID, record.DataSourceUID = previous.TargetUID, previous.DataSourceUID
 	}
-	data, err := r.diskCredentials(&record)
+	data, err := r.buildDiskCredentials(&record)
 	if err != nil {
 		return
 	}
@@ -129,7 +158,7 @@ func (r *Builder) registerDisk(pvc *core.PersistentVolumeClaim, spec api.VSphere
 	return r.ensureDiskCredential(cm, work.SecretName(record.TargetUID), data)
 }
 
-func (r *Builder) saveRegistration(cm *core.ConfigMap, record *work.Record) (err error) {
+func (r *diskRegistrar) saveRegistration(cm *core.ConfigMap, record *work.Record) (err error) {
 	data, err := json.Marshal(record)
 	if err != nil {
 		return liberr.Wrap(err)
@@ -149,7 +178,7 @@ func (r *Builder) saveRegistration(cm *core.ConfigMap, record *work.Record) (err
 	return
 }
 
-func (r *Builder) ensureTarget(association *core.ConfigMap, record *work.Record, obj client.Object) (err error) {
+func (r *diskRegistrar) ensureTarget(association *core.ConfigMap, record *work.Record, obj client.Object) (err error) {
 	uid := &record.DataSourceUID
 	pvc, claim := obj.(*core.PersistentVolumeClaim)
 	if claim {
@@ -180,7 +209,7 @@ func (r *Builder) ensureTarget(association *core.ConfigMap, record *work.Record,
 	return record.ValidateDataSource(obj.(*api.VSphereXcopyVolumePopulator))
 }
 
-func (r *Builder) ensureWork(association *core.ConfigMap, record *work.Record) (cm *core.ConfigMap, err error) {
+func (r *diskRegistrar) ensureWork(association *core.ConfigMap, record *work.Record) (cm *core.ConfigMap, err error) {
 	ctx := context.TODO()
 	cm, err = record.Build(association.Namespace)
 	if err != nil {
@@ -214,7 +243,7 @@ func (r *Builder) ensureWork(association *core.ConfigMap, record *work.Record) (
 	return
 }
 
-func (r *Builder) ensureDiskCredential(cm *core.ConfigMap, name string, data map[string][]byte) (err error) {
+func (r *diskRegistrar) ensureDiskCredential(cm *core.ConfigMap, name string, data map[string][]byte) (err error) {
 	ctx := context.TODO()
 	key := client.ObjectKey{Namespace: cm.Namespace, Name: name}
 	secret := &core.Secret{}

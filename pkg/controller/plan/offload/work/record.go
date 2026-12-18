@@ -61,6 +61,23 @@ type Record struct {
 	HostSecret, SSHPrivate, SSHPublic types.NamespacedName
 }
 
+// RequiresLease reports whether this worker performs ESXi rescans.
+func (r *Record) RequiresLease() bool {
+	switch r.CloneMethod {
+	case api.ESXiCloneMethodAPI, api.ESXiCloneMethodSSH, api.ESXiCloneMethodVIB:
+		return r.VolumeMode == core.PersistentVolumeBlock
+	}
+	return false
+}
+
+// CopyMethod identifies the only permitted runtime copy method.
+func (r *Record) CopyMethod() string {
+	if r.VolumeMode == core.PersistentVolumeFilesystem {
+		return "nfs"
+	}
+	return r.CloneMethod
+}
+
 // Name returns the name of the immutable record for a target PVC.
 func Name(uid types.UID) string { return Prefix + string(uid) }
 
