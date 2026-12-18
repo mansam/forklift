@@ -2,9 +2,12 @@ package vmware
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/xml"
 	"fmt"
+	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -70,7 +73,16 @@ func NewClient(vcenterUrl, username, password string) (Client, error) {
 	}
 	u.User = url.UserPassword(username, password)
 
-	soapClient := soap.NewClient(u, true)
+	insecure := os.Getenv("GOVMOMI_INSECURE") == "true"
+	soapClient := soap.NewClient(u, insecure)
+	if ca := os.Getenv("GOVMOMI_CA_CERT"); ca != "" && !insecure {
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM([]byte(ca)) {
+			return nil, fmt.Errorf("invalid vSphere Provider CA certificate")
+		}
+		soapClient.DefaultTransport().TLSClientConfig.RootCAs = roots
+	}
+	soapClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	vimClient, err := vim25.NewClient(ctx, soapClient)
 	if err != nil {
 		return nil, fmt.Errorf("Failed creating vSphere client: %w", err)

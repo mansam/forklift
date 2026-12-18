@@ -3,6 +3,7 @@ package primera3par
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -76,4 +77,16 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+func TestAuthenticationErrorHidesResponse(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "synthetic-token", http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	c := NewPrimera3ParClientWsImpl(srv.URL, "fixture", "fixture", true)
+	_, err := c.GetSessionKey()
+	if assert.Error(t, err) {
+		assert.NotContains(t, err.Error(), "synthetic-token")
+	}
 }

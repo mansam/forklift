@@ -68,6 +68,8 @@ func NewBlockStorageAPI(gumIPAddr, port, storageID, username, password string) *
 		username:   username,
 		password:   password,
 		httpClient: &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+
 			Transport: &http.Transport{
 				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 			},
@@ -174,6 +176,9 @@ func (api *BlockStorageAPI) makeHTTPRequest(methodType, url string, body, header
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if url == api.GenerateSession() || strings.HasPrefix(headers["Authorization"], "Basic ") {
+			return nil, fmt.Errorf("authentication failed with status %d", resp.StatusCode)
+		}
 		bodyBytes, _ := io.ReadAll(resp.Body)
 		var storageErr storageError
 		if json.Unmarshal(bodyBytes, &storageErr) == nil && storageErr.ErrorCode.SSB1 != "" && storageErr.ErrorCode.SSB2 != "" {
@@ -311,7 +316,7 @@ func (api *BlockStorageAPI) Connect() error {
 	api.sessionStartTime = time.Now()
 	api.isConnected = true
 
-	klog.Infof("Vantara session established: %s", api.sessionId)
+	klog.Info("Vantara session established")
 	return nil
 }
 

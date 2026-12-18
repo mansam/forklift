@@ -139,6 +139,8 @@ func NewRestClient(hostname, username, password, apiToken string, skipSSLVerify 
 	client := &RestClient{
 		hostname: hostname,
 		httpClient: &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+
 			Timeout:   time.Duration(httpTimeoutSeconds) * time.Second,
 			Transport: transport,
 		},
@@ -262,12 +264,12 @@ func (c *RestClient) getAPIToken(username, password string) error {
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("API token request failed with status %d: %s", resp.StatusCode, string(body))
+		return fmt.Errorf("API token request failed with status %d", resp.StatusCode)
 	}
 
 	var tokenResponse APITokenResponse
 	if err := json.Unmarshal(body, &tokenResponse); err != nil {
-		return fmt.Errorf("failed to parse API token response: %w", err)
+		return fmt.Errorf("invalid API token response")
 	}
 
 	c.apiToken = tokenResponse.APIToken
@@ -291,13 +293,13 @@ func (c *RestClient) getAuthToken() error {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	_, err = io.Copy(io.Discard, resp.Body)
 	if err != nil {
 		return fmt.Errorf("failed to read auth token response: %w", err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("auth token request failed with status %d: %s", resp.StatusCode, string(body))
+		return fmt.Errorf("auth token request failed with status %d", resp.StatusCode)
 	}
 
 	authToken := resp.Header.Get("x-auth-token")

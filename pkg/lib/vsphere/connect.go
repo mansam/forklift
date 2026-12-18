@@ -2,6 +2,7 @@ package vsphere
 
 import (
 	"context"
+	"net/http"
 	liburl "net/url"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ func Connect(ctx context.Context, rawURL, user, password, thumbprint string, ins
 	}
 	url.User = liburl.UserPassword(user, password)
 	soapClient := soap.NewClient(url, insecure)
+	soapClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if thumbprint != "" {
 		soapClient.SetThumbprint(url.Host, thumbprint)
 	}

@@ -2,6 +2,7 @@ package plan
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -16,6 +17,7 @@ import (
 	storage "k8s.io/api/storage/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/utils/ptr"
 	cdi "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -73,12 +75,14 @@ var _ = Describe("vSphere offload credential exports", func() {
 		writes          []*core.Secret
 		allowed         map[client.ObjectKey]bool
 		stopAfterPVC    error
+		interruptKind   string
 		deniedNamespace string
 	)
 
 	BeforeEach(func() {
 		GinkgoT().Setenv("POD_NAMESPACE", "installation")
 		stopAfterPVC = nil
+		interruptKind = ""
 		deniedNamespace = ""
 		k = createKubeVirt()
 		Expect(auth.AddToScheme(k.Scheme())).To(Succeed())
@@ -144,10 +148,10 @@ var _ = Describe("vSphere offload credential exports", func() {
 				writes = append(writes, s.DeepCopy())
 			}
 		}
-		array := &core.Secret{ObjectMeta: meta.ObjectMeta{Name: "array", Namespace: "providers"}, Data: map[string][]byte{"password": []byte("array-password")}}
+		array := &core.Secret{ObjectMeta: meta.ObjectMeta{Name: "array", Namespace: "providers"}, Data: map[string][]byte{"password": []byte("array-password"), "username": []byte("array-admin"), "management_address": []byte("array.example"), "STORAGE_HTTP_TIMEOUT_SECONDS": []byte("60"), "PURE_CLUSTER_PREFIX": []byte("lab"), "GOVMOMI_USERNAME": []byte("other-user"), "POWERMAX_PORT_GROUP_NAME": []byte("other-array"), "extra": []byte("private-data")}}
 		decoy := &core.Secret{ObjectMeta: meta.ObjectMeta{Name: "unlock", Namespace: "plans"}, Data: map[string][]byte{"passphrase": []byte("wrong-key")}}
 		unlock := &core.Secret{ObjectMeta: meta.ObjectMeta{Name: "unlock", Namespace: "keys"}, Data: map[string][]byte{"passphrase": []byte("unlock-key")}}
-		sc := &storage.StorageClass{ObjectMeta: meta.ObjectMeta{Name: "fast"}}
+		sc := &storage.StorageClass{ObjectMeta: meta.ObjectMeta{Name: "fast", UID: "sc-uid"}, Provisioner: "test.csi"}
 		network := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "config.openshift.io/v1", "kind": "Network",
 			"metadata": map[string]any{"name": "cluster"},
@@ -164,6 +168,23 @@ var _ = Describe("vSphere offload credential exports", func() {
 							sar.Status.Allowed = false
 						}
 						return nil
+					}
+					switch obj.(type) {
+					case *api.VSphereXcopyVolumePopulator:
+						if interruptKind == "data source" {
+							return errors.New("registration interrupted")
+						}
+					case *core.ConfigMap:
+						if interruptKind == "work" && obj.(*core.ConfigMap).Immutable != nil {
+							return errors.New("registration interrupted")
+						}
+					case *core.Secret:
+						if interruptKind == "credentials" {
+							return errors.New("registration interrupted")
+						}
+					}
+					if obj.GetUID() == "" {
+						obj.SetUID(uuid.NewUUID())
 					}
 					record(obj)
 					if err := c.Create(ctx, obj, opts...); err != nil {
@@ -193,6 +214,200 @@ var _ = Describe("vSphere offload credential exports", func() {
 		Expect(err).NotTo(HaveOccurred())
 		k.Ensurer, err = v.Ensurer(k.Context)
 		Expect(err).NotTo(HaveOccurred())
+	})
+
+	Context("when registering a cold disk", func() {
+		BeforeEach(func() {
+			k.Plan.Spec.Type = api.MigrationCold
+			vm.Warm = nil
+			Expect(k.Get(context.TODO(), client.ObjectKeyFromObject(k.Source.Provider), k.Source.Provider)).To(Succeed())
+			k.Source.Provider.Spec.URL = "https://127.0.0.1:64433/sdk"
+			Expect(k.Update(context.TODO(), k.Source.Provider)).To(Succeed())
+		})
+
+		DescribeTable("resumes partial registration safely before creating",
+			func(kind string) {
+				interruptKind = kind
+				_, err := k.PopulatorVolumes(vm.Ref)
+				Expect(err).To(HaveOccurred())
+				interruptKind = ""
+				pvcs, err := k.PopulatorVolumes(vm.Ref)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(pvcs).To(HaveLen(1))
+				first := pvcs[0].UID
+				pvcs, err = k.PopulatorVolumes(vm.Ref)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(pvcs[0].UID).To(Equal(first))
+				Expect(writes).To(HaveLen(1))
+				Expect(writes[0].Namespace).To(Equal("installation"))
+			},
+			Entry("the data source", "data source"), Entry("the work record", "work"), Entry("the credentials", "credentials"),
+		)
+		It("refreshes only the scoped keys when an administrator replaces an approved array Secret", func() {
+			pvcs, err := k.PopulatorVolumes(vm.Ref)
+			Expect(err).NotTo(HaveOccurred())
+			array := &core.Secret{ObjectMeta: meta.ObjectMeta{Namespace: "providers", Name: "array"}}
+			Expect(k.Delete(context.TODO(), array)).To(Succeed())
+			array.Data = map[string][]byte{"STORAGE_HOSTNAME": []byte("replacement.example"), "STORAGE_TOKEN": []byte("rotated"), "extra": []byte("private")}
+			Expect(k.Create(context.TODO(), array)).To(Succeed())
+			writes = nil
+			retry, err := k.PopulatorVolumes(vm.Ref)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(retry[0].UID).To(Equal(pvcs[0].UID))
+			Expect(writes).To(HaveLen(1))
+			Expect(writes[0].Namespace).To(Equal("installation"))
+			Expect(writes[0].Data).To(HaveKeyWithValue("STORAGE_TOKEN", []byte("rotated")))
+			Expect(writes[0].Data).NotTo(Or(HaveKey("STORAGE_PASSWORD"), HaveKey("STORAGE_USERNAME"), HaveKey("extra"), HaveKey("PURE_CLUSTER_PREFIX")))
+		})
+
+		It("rejects an uncertain create response even with matching target labels", func() {
+			stopAfterPVC = errors.New("interrupted")
+			_, err := k.PopulatorVolumes(vm.Ref)
+			Expect(err).To(HaveOccurred())
+			stopAfterPVC = nil
+			_, err = k.PopulatorVolumes(vm.Ref)
+			Expect(err).To(MatchError(ContainSubstring("collision")))
+			Expect(writes).To(BeEmpty())
+		})
+
+		DescribeTable("rejects a same-name replacement before staging", func(target client.Object) {
+			interruptKind = "credentials"
+			_, err := k.PopulatorVolumes(vm.Ref)
+			Expect(err).To(HaveOccurred())
+			interruptKind = ""
+			pvcs := &core.PersistentVolumeClaimList{}
+			Expect(k.List(context.TODO(), pvcs, client.InNamespace("target"))).To(Succeed())
+			Expect(pvcs.Items).To(HaveLen(1))
+			Expect(k.Get(context.TODO(), client.ObjectKeyFromObject(&pvcs.Items[0]), target)).To(Succeed())
+			Expect(k.Delete(context.TODO(), target)).To(Succeed())
+			target.SetUID("")
+			target.SetResourceVersion("")
+			Expect(k.Create(context.TODO(), target)).To(Succeed())
+			_, err = k.PopulatorVolumes(vm.Ref)
+			Expect(err).To(MatchError(ContainSubstring("changed")))
+			Expect(writes).To(BeEmpty())
+		}, Entry("PVC", &core.PersistentVolumeClaim{}), Entry("data source", &api.VSphereXcopyVolumePopulator{}))
+
+		Context("with CSI import only", func() {
+			BeforeEach(func() {
+				k.Map.Storage.Spec.Map[0].OffloadPlugin = &api.OffloadPlugin{CsiVolumeImport: &api.CsiVolumeImport{SecretRef: "array", StorageVendorProduct: "ontap"}}
+			})
+			It("leaves worker resources absent on repeated calls", func() {
+				for range 2 {
+					pvcs, err := k.PopulatorVolumes(vm.Ref)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(pvcs).To(BeEmpty())
+				}
+				Expect(writes).To(BeEmpty())
+				cms := &core.ConfigMapList{}
+				Expect(k.List(context.TODO(), cms, client.InNamespace("installation"))).To(Succeed())
+				Expect(cms.Items).To(HaveLen(1))
+				Expect(cms.Items[0].Name).To(Equal("forklift-offload-release"))
+			})
+		})
+
+		Context("with FlashSystem", func() {
+			BeforeEach(func() {
+				k.Map.Storage.Spec.Map[0].OffloadPlugin.VSphereXcopyPluginConfig.StorageVendorProduct = api.StorageVendorProductFlashSystem
+			})
+			It("delivers the endpoint without any array login or token", func() {
+				_, err := k.PopulatorVolumes(vm.Ref)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(writes).To(HaveLen(1))
+				Expect(writes[0].Data).To(HaveKeyWithValue("STORAGE_HOSTNAME", []byte("array.example")))
+				Expect(writes[0].Data).NotTo(Or(HaveKey("STORAGE_PASSWORD"), HaveKey("STORAGE_USERNAME"), HaveKey("STORAGE_TOKEN"), HaveKey("PURE_CLUSTER_PREFIX")))
+			})
+		})
+
+		It("does not publish credential values in errors for an invalid array endpoint", func() {
+			s := &core.Secret{}
+			Expect(k.Get(context.TODO(), client.ObjectKey{Namespace: "providers", Name: "array"}, s)).To(Succeed())
+			s.Data["management_address"] = []byte("https://fixture:private-data@array.example")
+			Expect(k.Update(context.TODO(), s)).To(Succeed())
+			writes = nil
+			_, err := k.PopulatorVolumes(vm.Ref)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).NotTo(ContainSubstring("private-data"))
+			Expect(writes).To(BeEmpty())
+		})
+		It("does not let a public CSI annotation suppress an approved mixed-disk operation", func() {
+			ctx := context.TODO()
+			decoy := &core.PersistentVolumeClaim{ObjectMeta: meta.ObjectMeta{
+				Namespace: "target", Name: "unrelated",
+				Labels:      map[string]string{"migration": string(k.Migration.UID), "vmID": vm.ID},
+				Annotations: map[string]string{planbase.AnnDiskSource: "[ds] guest/disk.vmdk", planbase.AnnCopyMethod: planbase.CopyMethodCsiImport},
+			}}
+			Expect(k.Create(ctx, decoy)).To(Succeed())
+			pvcs, err := k.PopulatorVolumes(vm.Ref)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pvcs).To(HaveLen(1))
+			Expect(pvcs[0].UID).NotTo(Equal(decoy.UID))
+		})
+
+		Context("with the Vantara plugin", func() {
+			BeforeEach(func() {
+				k.Map.Storage.Spec.Map[0].OffloadPlugin.VSphereXcopyPluginConfig.StorageVendorProduct = api.StorageVendorProductVantara
+			})
+			It("preserves the selected vendor settings and omits other vendor fields", func() {
+				array := &core.Secret{}
+				Expect(k.Get(context.TODO(), client.ObjectKey{Name: "array", Namespace: "providers"}, array)).To(Succeed())
+				array.Data["STORAGE_ID"] = []byte("abc")
+				array.Data["STORAGE_PORT"] = []byte("8443")
+				array.Data["HOSTGROUP_ID_LIST"] = []byte("12:34")
+				array.Data["COPY_SPEED"] = []byte("slower")
+				Expect(k.Update(context.TODO(), array)).To(Succeed())
+				writes = nil
+				_, err := k.PopulatorVolumes(vm.Ref)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(writes).To(HaveLen(1))
+				Expect(writes[0].Data).To(And(HaveKey("STORAGE_ID"), HaveKey("STORAGE_PORT"), HaveKey("HOSTGROUP_ID_LIST"), HaveKey("COPY_SPEED")))
+				Expect(writes[0].Data).NotTo(Or(HaveKey("PURE_CLUSTER_PREFIX"), HaveKey("POWERMAX_PORT_GROUP_NAME")))
+			})
+		})
+
+		Context("when SSH enrollment cannot be confirmed", func() {
+			BeforeEach(func() {
+				k.Source.Provider.Spec.Settings = map[string]string{api.ESXiCloneMethod: api.ESXiCloneMethodSSH}
+				Expect(k.Update(context.TODO(), k.Source.Provider)).To(Succeed())
+			})
+			It("denies keys outside trusted enrollment even when the public owner name and UID match", func() {
+				for _, kind := range []string{"private", "public"} {
+					Expect(k.Create(context.TODO(), &core.Secret{ObjectMeta: meta.ObjectMeta{Namespace: "providers", Name: "offload-ssh-keys-vc-" + kind, OwnerReferences: []meta.OwnerReference{{
+						APIVersion: api.SchemeGroupVersion.String(), Kind: "Provider", Name: "vc", UID: "vc-uid", Controller: ptr.To(true),
+					}}}, Data: map[string][]byte{kind + "-key": []byte("synthetic")}})).To(Succeed())
+				}
+				writes = nil
+				_, err := k.PopulatorVolumes(vm.Ref)
+				Expect(err).To(MatchError(ContainSubstring("SSH")))
+				Expect(writes).To(BeEmpty())
+			})
+		})
+
+		It("records both created UIDs and writes only the protected disk credential", func() {
+			pvcs, err := k.PopulatorVolumes(vm.Ref)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pvcs).To(HaveLen(1))
+			pvc := pvcs[0]
+			vp := &api.VSphereXcopyVolumePopulator{}
+			Expect(k.Get(context.TODO(), client.ObjectKeyFromObject(pvc), vp)).To(Succeed())
+			Expect(vp.Spec.SecretName).To(BeEmpty())
+			Expect(vp.OwnerReferences[0].UID).To(Equal(pvc.UID))
+			cm := &core.ConfigMap{}
+			Expect(k.Get(context.TODO(), client.ObjectKey{Namespace: "installation", Name: "offload-work-" + string(pvc.UID)}, cm)).To(Succeed())
+			Expect(cm.Immutable).To(Equal(ptr.To(true)))
+			Expect(cm.Finalizers).To(ContainElement("forklift.konveyor.io/offload-cleanup"))
+			Expect(cm.Data["work"]).To(And(ContainSubstring(string(vp.UID)), ContainSubstring(string(pvc.UID)), ContainSubstring("migration-uid"), ContainSubstring("plan-uid"), ContainSubstring("test.csi")))
+			Expect(cm.Data["work"]).NotTo(Or(ContainSubstring("vc-password"), ContainSubstring("array-password"), ContainSubstring("private-data")))
+			Expect(writes).To(HaveLen(1))
+			Expect(writes[0].Namespace).To(Equal("installation"))
+			Expect(writes[0].OwnerReferences[0].UID).To(Equal(cm.UID))
+			Expect(writes[0].Data).To(Equal(map[string][]byte{
+				"GOVMOMI_HOSTNAME": []byte("127.0.0.1:64433"), "GOVMOMI_USERNAME": []byte("vc-user"), "GOVMOMI_PASSWORD": []byte("vc-password"),
+				"GOVMOMI_INSECURE": []byte("false"), "GOVMOMI_CA_CERT": []byte("vc-ca"), "ESXI_CLONE_METHOD": []byte("vib"),
+				"STORAGE_HOSTNAME": []byte("array.example"), "STORAGE_USERNAME": []byte("array-admin"), "STORAGE_PASSWORD": []byte("array-password"),
+				"STORAGE_HTTP_TIMEOUT_SECONDS": []byte("60"), "PURE_CLUSTER_PREFIX": []byte("lab"),
+			}))
+		})
 	})
 
 	It("rejects unauthorized preflight inspection before copying credentials into the Plan namespace", func() {
@@ -375,7 +590,7 @@ var _ = Describe("vSphere offload credential exports", func() {
 					Expect(dvs[0].Annotations[planbase.AnnAllowClaimAdoption]).To(Equal("true"))
 				}
 				for _, s := range writes {
-					if s.Labels[kDV] == "true" {
+					if s.Namespace == "target" {
 						Expect(s.Data).To(Equal(expected))
 					}
 				}
@@ -388,6 +603,7 @@ var _ = Describe("vSphere offload credential exports", func() {
 				sim := simulator.VPX()
 				Expect(sim.Create()).To(Succeed())
 				DeferCleanup(sim.Remove)
+				sim.Service.TLS = new(tls.Config)
 				server := sim.Service.NewServer()
 				DeferCleanup(server.Close)
 				vc, err := govmomi.NewClient(ctx, server.URL, true)

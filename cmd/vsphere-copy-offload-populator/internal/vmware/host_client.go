@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/x509"
 	"fmt"
+	"net/http"
 	"net/url"
 
 	"github.com/vmware/govmomi"
@@ -44,6 +45,7 @@ func NewHostClient(ctx context.Context, address, username, password string, inse
 	u.User = url.UserPassword(username, password)
 
 	soapClient := soap.NewClient(u, insecureSkipVerify)
+	soapClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if len(caCert) > 0 {
 		roots := x509.NewCertPool()
 		if !roots.AppendCertsFromPEM(caCert) {

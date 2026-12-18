@@ -174,3 +174,22 @@ func TestResolveVMDK(t *testing.T) {
 		t.Errorf("unexpected error message: %v", err)
 	}
 }
+
+func TestRejectsCredentialRedirect(t *testing.T) {
+	other := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("unexpected request to a different array origin")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer other.Close()
+	array := httptest.NewTLSServer(http.RedirectHandler(other.URL, http.StatusTemporaryRedirect))
+	defer array.Close()
+
+	importer, err := NewHpeImporter(array.URL, "synthetic", "synthetic", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = importer.Resolve(&resolver.DiskBacking{VVolID: "vvol:test"})
+	if err == nil {
+		t.Fatal("expected resolution to stop at a redirect")
+	}
+}

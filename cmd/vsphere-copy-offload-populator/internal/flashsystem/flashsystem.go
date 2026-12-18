@@ -121,7 +121,9 @@ func NewFlashSystemAPIClient(managementIP, username, password string, sslSkipVer
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: sslSkipVerify},
 	}
-	httpClient := &http.Client{Transport: transport, Timeout: time.Second * 60}
+	httpClient := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport:     transport, Timeout: time.Second * 60}
 
 	client := &FlashSystemAPIClient{
 		ManagementIP: managementIP,

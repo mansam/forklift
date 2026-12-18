@@ -9,6 +9,8 @@ import (
 	appliancectrl "github.com/kubev2v/forklift/pkg/controller/copyappliance"
 	planbase "github.com/kubev2v/forklift/pkg/controller/plan/adapter/base"
 	plancontext "github.com/kubev2v/forklift/pkg/controller/plan/context"
+	"github.com/kubev2v/forklift/pkg/controller/plan/offload/testutil"
+	"github.com/kubev2v/forklift/pkg/controller/plan/offload/work"
 	"github.com/kubev2v/forklift/pkg/controller/provider/model/vsphere"
 	model "github.com/kubev2v/forklift/pkg/controller/provider/web/vsphere"
 	libcnd "github.com/kubev2v/forklift/pkg/lib/condition"
@@ -17,7 +19,9 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/vmware/govmomi/vim25/types"
+	admission "k8s.io/api/admissionregistration/v1"
 	v1 "k8s.io/api/apps/v1"
+	auth "k8s.io/api/authorization/v1"
 	core "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -26,11 +30,13 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/utils/ptr"
 	cnv "kubevirt.io/api/core/v1"
 	cdi "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 var builderLog = logging.WithName("vsphere-builder-test")
@@ -90,59 +96,6 @@ var _ = Describe("vSphere builder", func() {
 	})
 
 	Context("PopulatorVolumes", func() {
-		It("should created new secret with the provider secret and the storage secret data", func() {
-			builder := createBuilder(
-				&core.Secret{
-					ObjectMeta: meta.ObjectMeta{Name: "storage-test-secret", Namespace: "test"},
-					Data: map[string][]byte{
-						"storagekey": []byte("storageval"),
-					},
-				},
-				&core.Secret{
-					ObjectMeta: meta.ObjectMeta{Name: "migration-test-secret", Namespace: "test"},
-					Data: map[string][]byte{
-						"providerkey": []byte("providerval"),
-					},
-				},
-				&core.Secret{
-					ObjectMeta: meta.ObjectMeta{Name: "offload-ssh-keys-test-vsphere-provider-private", Namespace: "test"},
-					Data: map[string][]byte{
-						"private-key": []byte("fake-private-key"),
-					},
-				},
-				&core.Secret{
-					ObjectMeta: meta.ObjectMeta{Name: "offload-ssh-keys-test-vsphere-provider-public", Namespace: "test"},
-					Data: map[string][]byte{
-						"public-key": []byte("fake-public-key"),
-					},
-				},
-				&core.PersistentVolumeClaim{
-					ObjectMeta: meta.ObjectMeta{Name: "test-pvc", Namespace: "test"},
-				},
-			)
-
-			// Execute
-			pvc := &core.PersistentVolumeClaim{
-				ObjectMeta: meta.ObjectMeta{Name: "test-pvc", Namespace: "test"},
-			}
-			err := builder.mergeSecrets("migration-test-secret", "test", "storage-test-secret", "test", "merged-test-secret", pvc, "", false)
-			underTest := core.Secret{}
-			errGet := builder.Destination.Get(context.Background(), client.ObjectKey{
-				Name:      "merged-test-secret",
-				Namespace: "test"}, &underTest)
-
-			// Assert
-			Expect(err).NotTo(HaveOccurred())
-			Expect(errGet).NotTo(HaveOccurred())
-			Expect(underTest.Data).To(HaveLen(5))
-			Expect(underTest.Data).To(HaveKeyWithValue("storagekey", []byte("storageval")))
-			Expect(underTest.Data).To(HaveKeyWithValue("providerkey", []byte("providerval")))
-			Expect(underTest.Data).To(HaveKeyWithValue("GOVMOMI_HOSTNAME", []byte("vcenter.test.example.com")))
-			Expect(underTest.Data).To(HaveKey("SSH_PRIVATE_KEY"))
-			Expect(underTest.Data).To(HaveKey("SSH_PUBLIC_KEY"))
-			Expect(underTest.OwnerReferences).To(HaveLen(1))
-			Expect(underTest.OwnerReferences[0].Name).To(Equal("test-pvc"))
-		})
 		It("should set default access mode to ReadWriteMany for block volumes", func() {
 			// Setup
 			builder := createBuilder(
@@ -202,6 +155,7 @@ var _ = Describe("vSphere builder", func() {
 			builder.Map.Storage = &storageMap
 
 			// Execute
+			approveDiskFixture(builder)
 			pvcs, err := builder.PopulatorVolumes(ref.Ref{ID: vm.ID}, annotations, secretName)
 
 			// Assert
@@ -270,6 +224,7 @@ var _ = Describe("vSphere builder", func() {
 			builder.Map.Storage = &storageMap
 
 			// Execute
+			approveDiskFixture(builder)
 			pvcs, err := builder.PopulatorVolumes(ref.Ref{ID: vm.ID}, annotations, secretName)
 
 			// Assert
@@ -333,6 +288,7 @@ var _ = Describe("vSphere builder", func() {
 			}
 			builder.Map.Storage = &storageMap
 
+			approveDiskFixture(builder)
 			pvcs, err := builder.PopulatorVolumes(ref.Ref{ID: vm.ID}, map[string]string{}, "test-secret")
 
 			Expect(err).NotTo(HaveOccurred())
@@ -348,7 +304,7 @@ var _ = Describe("vSphere builder", func() {
 			Expect(populator.Spec.PriorityClassName).To(BeEmpty())
 			Expect(populator.Spec.MigrationHost).To(BeEmpty())
 			diskSecret := &core.Secret{}
-			Expect(builder.Destination.Get(context.TODO(), client.ObjectKey{Name: populator.Spec.SecretName, Namespace: populator.Namespace}, diskSecret)).To(Succeed())
+			Expect(builder.Destination.Get(context.TODO(), client.ObjectKey{Name: work.SecretName(pvcs[0].UID), Namespace: "installation"}, diskSecret)).To(Succeed())
 			Expect(diskSecret.Data).NotTo(HaveKey("ESXI_CLONE_METHOD"))
 			Expect(diskSecret.Data).NotTo(HaveKey("ESXI_HOST_ADDRESS"))
 		},
@@ -432,6 +388,7 @@ var _ = Describe("vSphere builder", func() {
 					}},
 				},
 			}
+			approveDiskFixture(builder)
 			pvcs, err := builder.PopulatorVolumes(ref.Ref{ID: vm.ID}, nil, "test-secret")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(pvcs).To(HaveLen(1))
@@ -493,6 +450,7 @@ var _ = Describe("vSphere builder", func() {
 			}
 			builder.Map.Storage = &storageMap
 
+			approveDiskFixture(builder)
 			pvcs, err := builder.PopulatorVolumes(ref.Ref{ID: vm.ID}, map[string]string{"test-annotation": "true"}, "test-secret")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(pvcs).To(HaveLen(1))
@@ -502,7 +460,13 @@ var _ = Describe("vSphere builder", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(populator.Spec.PriorityClassName).To(Equal("xcopy-migration"))
 			diskSecret := &core.Secret{}
-			Expect(builder.Destination.Get(context.TODO(), client.ObjectKey{Name: populator.Spec.SecretName, Namespace: populator.Namespace}, diskSecret)).To(Succeed())
+			Expect(builder.Destination.Get(context.TODO(), client.ObjectKey{Name: work.SecretName(pvcs[0].UID), Namespace: "installation"}, diskSecret)).To(Succeed())
+			if method == v1beta1.ESXiCloneMethodSSH {
+				Expect(diskSecret.Data).To(HaveKey("SSH_PRIVATE_KEY"))
+				Expect(diskSecret.Data).To(HaveKey("SSH_PUBLIC_KEY"))
+			} else {
+				Expect(diskSecret.Data).NotTo(HaveKey("SSH_PRIVATE_KEY"))
+			}
 			if method == v1beta1.ESXiCloneMethodAPI {
 				Expect(populator.Spec.MigrationHost).To(Equal("vm-host"))
 				Expect(diskSecret.Data).To(HaveKeyWithValue("ESXI_HOST_ADDRESS", []byte("10.0.0.10")))
@@ -567,6 +531,7 @@ var _ = Describe("vSphere builder", func() {
 			}
 			builder.Map.Storage = &storageMap
 
+			approveDiskFixture(builder)
 			pvcs, err := builder.PopulatorVolumes(ref.Ref{ID: vm.ID}, map[string]string{"test-annotation": "true"}, "test-secret")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(pvcs).To(HaveLen(1))
@@ -575,6 +540,13 @@ var _ = Describe("vSphere builder", func() {
 			err = builder.Destination.Get(context.TODO(), client.ObjectKey{Name: pvcs[0].Name, Namespace: pvcs[0].Namespace}, populator)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(populator.Spec.MigrationHost).To(BeElementOf("host1", "host2"))
+			host := populator.Spec.MigrationHost
+			for range 3 {
+				_, err = builder.PopulatorVolumes(ref.Ref{ID: vm.ID}, nil, "")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(builder.Destination.Get(context.TODO(), client.ObjectKeyFromObject(populator), populator)).To(Succeed())
+				Expect(populator.Spec.MigrationHost).To(Equal(host))
+			}
 		})
 	})
 
@@ -1829,6 +1801,7 @@ var _ = Describe("vSphere builder", func() {
 				Warm: &plan.Warm{},
 			},
 		}
+		approveDiskFixture(builder)
 		pvcs, err := builder.PopulatorVolumes(ref.Ref{ID: vm.ID}, map[string]string{}, "migration-test-secret")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pvcs).To(HaveLen(1))
@@ -2472,6 +2445,7 @@ var _ = Describe("excludeDisks", func() {
 				},
 			})
 
+			approveDiskFixture(builder)
 			pvcs, err := builder.PopulatorVolumes(ref.Ref{ID: vm.ID}, map[string]string{"test-annotation": "true"}, "test-secret")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(pvcs).To(HaveLen(1))
@@ -2684,105 +2658,82 @@ var _ = Describe("Copy appliance DataVolumes", func() {
 	})
 })
 
-var _ = Describe("api clone method host credentials", func() {
-	const hostID = "host-36"
-
-	hostCR := func(ip, secretName string) *v1beta1.Host {
-		return readyHost(&v1beta1.Host{
-			ObjectMeta: meta.ObjectMeta{Name: "esxi-host-36", Namespace: "test"},
-			Spec: v1beta1.HostSpec{
-				IpAddress: ip,
-				Secret:    core.ObjectReference{Name: secretName, Namespace: "test"},
-			},
-		})
-	}
-
-	It("resolves the address and credentials of the pinned host", func() {
-		builder := createBuilder(&core.Secret{
-			ObjectMeta: meta.ObjectMeta{Name: "esxi-creds", Namespace: "test"},
-			Data: map[string][]byte{
-				"user":     []byte("root"),
-				"password": []byte("s3cret"),
-			},
-		})
-		builder.hosts = map[string]*v1beta1.Host{hostID: hostCR("10.0.0.10", "esxi-creds")}
-
-		address, user, password, err := builder.resolveHostCredentials(hostID)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(address).To(Equal("10.0.0.10"))
-		Expect(string(user)).To(Equal("root"))
-		Expect(string(password)).To(Equal("s3cret"))
+var _ = Describe("offload worker credential binding", func() {
+	var b *Builder
+	var vm model.VM
+	BeforeEach(func() {
+		b = createBuilder()
+		vm.ID, vm.Name, vm.Host = "test-vm-id", "guest", "host-36"
+		vm.Disks = []vsphere.Disk{{Datastore: vsphere.Ref{ID: "ds"}, Key: 2000, Bus: vsphere.SCSI, File: "[ds] guest/disk.vmdk", Capacity: 1 << 20}}
+		b.Source.Inventory = &mockInventory{ds: model.Datastore{Resource: model.Resource{ID: "ds"}}, vm: vm}
+		b.Map.Storage = &v1beta1.StorageMap{Spec: v1beta1.StorageMapSpec{Map: []v1beta1.StoragePair{{
+			Source: ref.Ref{ID: "ds"}, Destination: v1beta1.DestinationStorage{StorageClass: "fast"},
+			OffloadPlugin: &v1beta1.OffloadPlugin{VSphereXcopyPluginConfig: &v1beta1.VSphereXcopyPluginConfig{SecretRef: "array"}},
+		}}}}
+		b.Source.Provider.Spec.Settings = map[string]string{v1beta1.ESXiCloneMethod: v1beta1.ESXiCloneMethodAPI}
+		b.hosts = map[string]*v1beta1.Host{vm.Host: readyHost(&v1beta1.Host{ObjectMeta: meta.ObjectMeta{Name: "esxi"}, Spec: v1beta1.HostSpec{IpAddress: "192.0.2.36"}})}
 	})
-
-	DescribeTable("injects the Host secret credentials and TLS configuration", func(insecure string, caKey string) {
-		builder := createBuilder(&core.Secret{
-			ObjectMeta: meta.ObjectMeta{Name: "esxi-creds", Namespace: "test"},
-			Data: map[string][]byte{
-				"user":               []byte("root"),
-				"password":           []byte("s3cret"),
-				"insecureSkipVerify": []byte(insecure),
-				caKey:                []byte("host-ca"),
-			},
-		})
-		builder.hosts = map[string]*v1beta1.Host{hostID: hostCR("10.0.0.10", "esxi-creds")}
-
-		secret := &core.Secret{Data: map[string][]byte{}}
-		Expect(builder.addHostCredentialsToSecret(secret, hostID)).To(Succeed())
-		Expect(secret.Data).To(HaveKeyWithValue("ESXI_HOST_ADDRESS", []byte("10.0.0.10")))
+	It("denies SSH keys owned by a replaced Provider", func() {
+		b.Source.Provider.Spec.Settings[v1beta1.ESXiCloneMethod] = v1beta1.ESXiCloneMethodSSH
+		approveDiskFixture(b)
+		key := &core.Secret{}
+		Expect(b.Get(context.TODO(), client.ObjectKey{Namespace: "installation", Name: "offload-ssh-keys-test-vsphere-provider-private"}, key)).To(Succeed())
+		key.OwnerReferences[0].UID = "other-provider"
+		Expect(b.Update(context.TODO(), key)).To(Succeed())
+		_, err := b.PopulatorVolumes(ref.Ref{ID: vm.ID}, nil, "")
+		Expect(err).To(MatchError(ContainSubstring("SSH")))
+	})
+	DescribeTable("uses only the selected Host login and its TLS settings", func(insecure, caKey string) {
+		approveDiskFixture(b)
+		login := &core.Secret{}
+		Expect(b.Get(context.TODO(), client.ObjectKey{Namespace: "installation", Name: "esxi-login"}, login)).To(Succeed())
+		login.Data["insecureSkipVerify"] = []byte(insecure)
+		login.Data[caKey] = []byte("host-ca")
+		Expect(b.Update(context.TODO(), login)).To(Succeed())
+		pvcs, err := b.PopulatorVolumes(ref.Ref{ID: vm.ID}, nil, "")
+		Expect(err).NotTo(HaveOccurred())
+		secret := &core.Secret{}
+		Expect(b.Get(context.TODO(), client.ObjectKey{Namespace: "installation", Name: work.SecretName(pvcs[0].UID)}, secret)).To(Succeed())
+		Expect(secret.Data).To(HaveKeyWithValue("ESXI_HOST_ADDRESS", []byte("192.0.2.36")))
 		Expect(secret.Data).To(HaveKeyWithValue("ESXI_HOST_USERNAME", []byte("root")))
-		Expect(secret.Data).To(HaveKeyWithValue("ESXI_HOST_PASSWORD", []byte("s3cret")))
+		Expect(secret.Data).To(HaveKeyWithValue("ESXI_HOST_PASSWORD", []byte("host-password")))
 		Expect(secret.Data).To(HaveKeyWithValue("ESXI_HOST_INSECURE_SKIP_VERIFY", []byte(insecure)))
 		Expect(secret.Data).To(HaveKeyWithValue("ESXI_HOST_CA_CERT", []byte("host-ca")))
+		Expect(secret.Data).NotTo(HaveKey("SSH_PRIVATE_KEY"))
 	},
 		Entry("verified TLS with standard CA field", "false", "ca.crt"),
 		Entry("verified TLS with legacy CA field", "false", "cacert"),
 		Entry("explicit insecure TLS", "true", "ca.crt"),
 	)
-
-	DescribeTable("reports why the host is unusable",
-		func(mutate func(b *Builder), id string, expected string) {
-			builder := createBuilder(&core.Secret{
-				ObjectMeta: meta.ObjectMeta{Name: "esxi-creds", Namespace: "test"},
-				Data: map[string][]byte{
-					"user":     []byte("root"),
-					"password": []byte("s3cret"),
-				},
-			})
-			builder.hosts = map[string]*v1beta1.Host{hostID: hostCR("10.0.0.10", "esxi-creds")}
-			mutate(builder)
-
-			_, _, _, err := builder.resolveHostCredentials(id)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring(expected))
-		},
-		Entry("the host could not be determined",
-			func(*Builder) {}, "", "could not be determined"),
-		Entry("no Host CR exists for the host",
-			func(*Builder) {}, "host-99", "no Ready Host CR"),
-		Entry("the Host CR has no ipAddress",
-			func(b *Builder) {
-				b.hosts = map[string]*v1beta1.Host{hostID: hostCR("", "esxi-creds")}
-			}, hostID, "empty spec.ipAddress"),
-		Entry("the secret has no username",
-			func(b *Builder) {
-				secret := &core.Secret{}
-				Expect(b.Get(context.TODO(), client.ObjectKey{Name: "esxi-creds", Namespace: "test"}, secret)).To(Succeed())
-				delete(secret.Data, "user")
-				Expect(b.Update(context.TODO(), secret)).To(Succeed())
-			}, hostID, "missing 'user' or 'password'"),
-		Entry("the secret has no password",
-			func(b *Builder) {
-				secret := &core.Secret{}
-				Expect(b.Get(context.TODO(), client.ObjectKey{Name: "esxi-creds", Namespace: "test"}, secret)).To(Succeed())
-				delete(secret.Data, "password")
-				Expect(b.Update(context.TODO(), secret)).To(Succeed())
-			}, hostID, "missing 'user' or 'password'"),
-		Entry("the referenced secret does not exist",
-			func(b *Builder) {
-				b.hosts = map[string]*v1beta1.Host{hostID: hostCR("10.0.0.10", "missing")}
-			}, hostID, "could not be read"),
+	DescribeTable("blocks API clone for an invalid Host binding", func(mutate func()) {
+		approveDiskFixture(b)
+		mutate()
+		_, err := b.PopulatorVolumes(ref.Ref{ID: vm.ID}, nil, "")
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).NotTo(ContainSubstring("host-password"))
+	},
+		Entry("missing Host", func() { delete(b.hosts, vm.Host) }),
+		Entry("changed inventory endpoint", func() { b.Source.Inventory.(*mockInventory).host.ManagementServerIp = "192.0.2.2" }),
+		Entry("changed Host", func() {
+			h := b.hosts[vm.Host].DeepCopy()
+			h.Spec.IpAddress = "192.0.2.2"
+			Expect(b.Update(context.TODO(), h)).To(Succeed())
+		}),
+		Entry("wrong Provider", func() {
+			h := b.hosts[vm.Host].DeepCopy()
+			h.Spec.Provider.Name = "other"
+			Expect(b.Update(context.TODO(), h)).To(Succeed())
+		}),
+		Entry("missing login", func() {
+			Expect(b.Delete(context.TODO(), &core.Secret{ObjectMeta: meta.ObjectMeta{Namespace: "installation", Name: "esxi-login"}})).To(Succeed())
+		}),
+		Entry("incomplete login", func() {
+			s := &core.Secret{}
+			Expect(b.Get(context.TODO(), client.ObjectKey{Namespace: "installation", Name: "esxi-login"}, s)).To(Succeed())
+			delete(s.Data, "password")
+			Expect(b.Update(context.TODO(), s)).To(Succeed())
+		}),
 	)
-
 	It("defaults the clone method to vib when the provider does not set it", func() {
 		builder := createBuilder()
 		Expect(builder.esxiCloneMethod()).To(Equal(v1beta1.ESXiCloneMethodVIB))
@@ -2793,6 +2744,94 @@ var _ = Describe("api clone method host credentials", func() {
 		Expect(builder.esxiCloneMethod()).To(Equal(v1beta1.ESXiCloneMethodAPI))
 	})
 })
+
+// approveDiskFixture submits the selected map, Plan and Migration through
+// admission and simulates the API server's assignment of object UIDs.
+func approveDiskFixture(b *Builder) {
+	GinkgoT().Setenv("POD_NAMESPACE", "installation")
+	ctx := context.TODO()
+	Expect(admission.AddToScheme(b.Scheme())).To(Succeed())
+	Expect(auth.AddToScheme(b.Scheme())).To(Succeed())
+	b.Client = interceptor.NewClient(b.Client.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if sar, ok := obj.(*auth.SubjectAccessReview); ok {
+				sar.Status.Allowed = true
+				return nil
+			}
+			if obj.GetUID() == "" {
+				obj.SetUID(uuid.NewUUID())
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+	b.Destination.Client = b.Client
+	for _, o := range testutil.Install("installation") {
+		Expect(b.Create(ctx, o)).To(Succeed())
+	}
+	p := b.Plan
+	p.UID, p.Generation = "plan", 1
+	src, dst := b.Source.Provider, b.Destination.Provider
+	src.Generation, dst.Generation = 1, 1
+	src.Spec.URL = "https://127.0.0.1:64433/sdk"
+	src.Namespace = "installation"
+	b.Source.Secret.Namespace = src.Namespace
+	src.Spec.Secret = core.ObjectReference{Name: b.Source.Secret.Name, Namespace: src.Namespace}
+	b.Source.Secret.Data = map[string][]byte{"user": []byte("vc"), "password": []byte("login")}
+	for _, obj := range []client.Object{src, dst, b.Source.Secret} {
+		Expect(b.Create(ctx, obj)).To(Succeed())
+	}
+	p.Provider.Source, p.Provider.Destination = src, dst
+	p.Spec.Provider.Source = core.ObjectReference{Name: src.Name, Namespace: src.Namespace}
+	p.Spec.Provider.Destination = core.ObjectReference{Name: dst.Name, Namespace: dst.Namespace}
+	p.Spec.Map.Network = core.ObjectReference{Name: "network", Namespace: "test"}
+	p.Spec.Map.Storage = core.ObjectReference{Name: "storage", Namespace: "test"}
+	p.Map.Network = &v1beta1.NetworkMap{ObjectMeta: meta.ObjectMeta{Name: "network", Namespace: "test", Generation: 1}, Spec: v1beta1.NetworkMapSpec{Provider: p.Spec.Provider}}
+	b.Map.Network = p.Map.Network
+	Expect(b.Create(ctx, p.Map.Network)).To(Succeed())
+	m := b.Map.Storage
+	m.ObjectMeta = meta.ObjectMeta{Name: "storage", Namespace: "test", Generation: 1, UID: "map"}
+	m.Spec.Provider = p.Spec.Provider
+	p.Map.Storage = m
+	for _, pair := range m.Spec.Map {
+		var name string
+		if x := pair.OffloadPlugin.VSphereXcopyPluginConfig; x != nil {
+			x.StorageVendorProduct = v1beta1.StorageVendorProductPureFlashArray
+			name = x.SecretRef
+		} else {
+			name = pair.OffloadPlugin.VSphereNfsCopyPluginConfig.SecretRef
+		}
+		secret := &core.Secret{ObjectMeta: meta.ObjectMeta{Namespace: src.Namespace, Name: name}}
+		secret.Data = map[string][]byte{"STORAGE_HOSTNAME": []byte("array.example"), "STORAGE_TOKEN": []byte("synthetic")}
+		Expect(b.Create(ctx, secret)).To(Succeed())
+		Expect(b.Create(ctx, &storagev1.StorageClass{ObjectMeta: meta.ObjectMeta{Name: pair.Destination.StorageClass}, Provisioner: "test.csi"})).To(Succeed())
+	}
+	b.Migration.Name, b.Migration.Namespace, b.Migration.Generation = "migration", "test", 1
+	b.Migration.Spec.Plan = core.ObjectReference{Name: p.Name, Namespace: p.Namespace}
+	switch src.Spec.Settings[v1beta1.ESXiCloneMethod] {
+	case v1beta1.ESXiCloneMethodSSH:
+		for _, k := range []string{"private", "public"} {
+			Expect(b.Create(ctx, &core.Secret{ObjectMeta: meta.ObjectMeta{Name: "offload-ssh-keys-test-vsphere-provider-" + k, Namespace: src.Namespace,
+				OwnerReferences: []meta.OwnerReference{{Kind: "Provider", APIVersion: v1beta1.SchemeGroupVersion.String(), Name: src.Name, UID: src.UID, Controller: ptr.To(true)}}},
+				Data: map[string][]byte{k + "-key": []byte("fixture-" + k)}})).To(Succeed())
+		}
+	case v1beta1.ESXiCloneMethodAPI:
+		for id, h := range b.hosts {
+			h.Spec.Provider = p.Spec.Provider.Source
+			h.Spec.Ref = ref.Ref{ID: id}
+			h.Namespace = src.Namespace
+			h.Spec.Secret = core.ObjectReference{Name: "esxi-login", Namespace: src.Namespace}
+			h.Generation, h.Status.ObservedGeneration = 1, 1
+			Expect(b.Create(ctx, h)).To(Succeed())
+			Expect(b.Create(ctx, &core.Secret{ObjectMeta: meta.ObjectMeta{Name: "esxi-login", Namespace: src.Namespace}, Data: map[string][]byte{"user": []byte("root"), "password": []byte("host-password")}})).To(Succeed())
+			host := &model.Host{}
+			host.ID, host.ManagementServerIp = id, h.Spec.IpAddress
+			b.Source.Inventory.(*mockInventory).host = host
+		}
+	}
+	for _, obj := range []client.Object{m, p, b.Migration} {
+		Expect(testutil.Approve(b.Client, obj, "admin")).To(Succeed())
+	}
+}
 
 func createBuilder(objs ...runtime.Object) *Builder {
 	scheme := runtime.NewScheme()

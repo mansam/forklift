@@ -52,3 +52,24 @@ func TestHostClientTLS(t *testing.T) {
 		})
 	}
 }
+
+func TestProviderClientTLS(t *testing.T) {
+	model := simulator.VPX()
+	if err := model.Create(); err != nil {
+		t.Fatal(err)
+	}
+	defer model.Remove()
+	model.Service.TLS = new(tls.Config)
+	server := model.Service.NewServer()
+	defer server.Close()
+	t.Setenv("GOVMOMI_INSECURE", "false")
+	t.Setenv("GOVMOMI_CA_CERT", "")
+	if _, err := NewClient(server.URL.Host, "user", "pass"); err == nil {
+		t.Fatal("accepted an untrusted provider certificate")
+	}
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	t.Setenv("GOVMOMI_CA_CERT", string(cert))
+	if _, err := NewClient(server.URL.Host, "user", "pass"); err != nil {
+		t.Fatal(err)
+	}
+}

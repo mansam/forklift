@@ -35,6 +35,8 @@ func NewHpeImporter(host, user, pass string, skipSSL bool) (*HpeImporter, error)
 		user:    user,
 		pass:    pass,
 		client: &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
 				TLSClientConfig: &tls.Config{InsecureSkipVerify: skipSSL}, //nolint:gosec

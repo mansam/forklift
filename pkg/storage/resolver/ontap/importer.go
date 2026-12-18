@@ -88,6 +88,8 @@ func NewOntapImporter(host, user, pass, svm, backendUUID, driverType string, ski
 		storageClass: storageClass,
 		k8sClient:    k8sClient,
 		httpClient: &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
 				TLSClientConfig: &tls.Config{InsecureSkipVerify: skipSSL}, //nolint:gosec

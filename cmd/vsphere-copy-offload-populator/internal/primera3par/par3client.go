@@ -99,6 +99,8 @@ func NewPrimera3ParClientWsImpl(storageHostname, storageUsername, storagePasswor
 		Password: storagePassword,
 		Username: storageUsername,
 		HTTPClient: &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+
 			Timeout: primera3ParHTTPTimeout,
 			Transport: &http.Transport{
 				TLSClientConfig: &tls.Config{InsecureSkipVerify: skipSSLVerification}, // Disable SSL verification
@@ -318,21 +320,13 @@ func (p *Primera3ParClientWsImpl) GetSessionKey() (string, error) {
 		return "", fmt.Errorf("failed to read response: %w", err)
 	}
 
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		var errorResp struct {
-			Code int    `json:"code"`
-			Desc string `json:"desc"`
-		}
-
-		if err := json.Unmarshal(bodyBytes, &errorResp); err == nil {
-			return "", fmt.Errorf("authentication failed: %s (code %d)", errorResp.Desc, errorResp.Code)
-		}
-		return "", fmt.Errorf("authentication failed with status %d: %s", resp.StatusCode, string(bodyBytes))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("authentication failed with status %d", resp.StatusCode)
 	}
 
 	var response map[string]string
 	if err := json.Unmarshal(bodyBytes, &response); err != nil {
-		return "", fmt.Errorf("failed to parse session key response: %w", err)
+		return "", fmt.Errorf("invalid session key response")
 	}
 
 	if sessionKey, ok := response["key"]; ok {
@@ -342,7 +336,7 @@ func (p *Primera3ParClientWsImpl) GetSessionKey() (string, error) {
 		return sessionKey, nil
 	}
 
-	return "", fmt.Errorf("failed to retrieve session key, response: %s", string(bodyBytes))
+	return "", fmt.Errorf("failed to retrieve session key")
 }
 
 func ensureSetPrefix(name string) string {

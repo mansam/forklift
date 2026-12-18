@@ -1,7 +1,9 @@
 package infinibox
 
 import (
+	"crypto/tls"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -180,6 +182,8 @@ func NewInfiniboxClonner(hostname, username, password string, insecure bool) (In
 
 	// Create InfiniBox client
 	client := iboxapi.NewIboxClient(logger, creds)
+	client.HTTPClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client.HTTPClient.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: insecure}}
 
 	clonner := InfiniboxClonner{
 		api: client,

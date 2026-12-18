@@ -395,6 +395,10 @@ func handleArgs() (pv populator.PersistentVolume) {
 	flag.StringVar(&metricsPath, "metrics-path", "/metrics", "The HTTP path where prometheus metrics will be exposed. Default is `/metrics`.")
 	// Other args
 	flag.BoolVar(&showVersion, "version", false, "display the version string")
+	// Flag defaults are printed on help and argument errors.
+	for _, name := range []string{"storage-username", "storage-password", "storage-token", "vsphere-username", "vsphere-password", "esxi-host-username", "esxi-host-password", "esxi-host-ca-cert"} {
+		flag.Lookup(name).DefValue = ""
+	}
 	flag.Parse()
 
 	if showVersion {

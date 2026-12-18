@@ -2363,12 +2363,18 @@ func (r *KubeVirt) DataVolumes(vm *plan.VMStatus) (dataVolumes []cdi.DataVolume,
 
 func (r *KubeVirt) PopulatorVolumes(vmRef ref.Ref) (pvcs []*core.PersistentVolumeClaim, err error) {
 	annotations := ensurer.EnsurePVCAnnotations(nil)
-	if r.Plan.IsWarm() && offload.Enabled(r.Map.Storage) {
-		importer, importErr := r.ensureImporterSecret(vmRef)
-		if importErr != nil {
-			return nil, importErr
+	if r.Plan.IsSourceProviderVSphere() {
+		if err = r.ValidateOffload(); err != nil {
+			return
 		}
-		annotations[planbase.AnnSecret] = importer.Name
+		if r.Plan.IsWarm() {
+			importer, importErr := r.ensureImporterSecret(vmRef)
+			if importErr != nil {
+				return nil, importErr
+			}
+			annotations[planbase.AnnSecret] = importer.Name
+		}
+		return r.Builder.PopulatorVolumes(vmRef, annotations, "")
 	}
 	labels := r.vmLabels(vmRef)
 	labels[kPopulator] = "true"

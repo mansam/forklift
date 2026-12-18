@@ -3,6 +3,7 @@ package powermax
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"testing"
 
@@ -39,6 +40,7 @@ func TestNewPowermaxClonner(t *testing.T) {
 		os.Setenv("POWERMAX_SYMMETRIX_ID", "123")
 		os.Setenv("POWERMAX_PORT_GROUP_NAME", "456")
 
+		mockClient.EXPECT().GetHTTPClient().Return(&http.Client{})
 		mockClient.EXPECT().Authenticate(gomock.Any(), gomock.Any()).Return(nil)
 		mockClient.EXPECT().GetSymmetrixByID(gomock.Any(), "123").Return(&v100.Symmetrix{
 			SymmetrixID: "123",

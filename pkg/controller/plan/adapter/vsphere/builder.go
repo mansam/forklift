@@ -3,13 +3,11 @@ package vsphere
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
-	"math/rand"
 	"net"
 	liburl "net/url"
 	"regexp"
@@ -184,6 +182,9 @@ type Builder struct {
 	// Use the same endpoint for the consumer and its Secret, even when the
 	// Host is reserved for workers and the consumer must use the Provider.
 	transfers map[string]transferLogin
+	// Only the CSI resolver can mark a disk as already handled. The tenant
+	// can change labels and annotations on any public claim.
+	csiDisks map[string]map[int32]bool
 }
 
 type transferLogin struct {
@@ -1661,95 +1662,6 @@ func (r *Builder) esxiCloneMethod() string {
 	return api.ESXiCloneMethodVIB
 }
 
-// HostCredentialsError reports that the api clone method was selected but the
-// credentials of the ESXi host performing the copy could not be resolved.
-type HostCredentialsError struct {
-	HostID string
-	Reason string
-}
-
-func (e *HostCredentialsError) Error() string {
-	return fmt.Sprintf(
-		"esxiCloneMethod is %q, which requires credentials for the ESXi host performing the copy, but %s",
-		api.ESXiCloneMethodAPI, e.Reason)
-}
-
-// resolveHostCredentials looks up the Host CR for hostID and returns the SDK
-// address and credentials the api clone method logs in with.
-func (r *Builder) resolveHostCredentials(hostID string) (address string, user, password []byte, err error) {
-	if hostID == "" {
-		err = &HostCredentialsError{Reason: "the ESXi host for this disk could not be determined"}
-		return
-	}
-	hostDef, found := r.hosts[hostID]
-	if !found {
-		err = &HostCredentialsError{
-			HostID: hostID,
-			Reason: fmt.Sprintf(
-				"no Ready Host CR for ESXi host %q exists in namespace %q. Create a Host CR for that host with spec.ipAddress and a secret holding 'user' and 'password'",
-				hostID, r.Source.Provider.Namespace),
-		}
-		return
-	}
-	if hostDef.Spec.IpAddress == "" {
-		err = &HostCredentialsError{
-			HostID: hostID,
-			Reason: fmt.Sprintf("Host CR %q for ESXi host %q has an empty spec.ipAddress", hostDef.Name, hostID),
-		}
-		return
-	}
-
-	hostSecret, sErr := r.hostSecret(hostDef)
-	if sErr != nil {
-		err = &HostCredentialsError{
-			HostID: hostID,
-			Reason: fmt.Sprintf("secret %q referenced by Host CR %q could not be read: %s",
-				hostDef.Spec.Secret.Name, hostDef.Name, sErr),
-		}
-		return
-	}
-	// Re-verify the binding at staging time; the address was verified at
-	// load time, so only the generation, secret namespace and provider key
-	// are re-checked here (nil inventory host).
-	if bErr := model.CheckHostBinding(hostDef, r.Source.Provider, hostSecret, nil); bErr != nil {
-		err = &HostCredentialsError{HostID: hostID, Reason: bErr.Error()}
-		return
-	}
-	user, password = hostSecret.Data["user"], hostSecret.Data["password"]
-	if len(user) == 0 || len(password) == 0 {
-		err = &HostCredentialsError{
-			HostID: hostID,
-			Reason: fmt.Sprintf("secret %q referenced by Host CR %q is missing 'user' or 'password'",
-				hostDef.Spec.Secret.Name, hostDef.Name),
-		}
-		return
-	}
-
-	address = hostDef.Spec.IpAddress
-	return
-}
-
-// addHostCredentialsToSecret injects the ESXi host SDK credentials the api
-// clone method needs into the per-disk populator secret.
-func (r *Builder) addHostCredentialsToSecret(secret *core.Secret, hostID string) error {
-	address, user, password, err := r.resolveHostCredentials(hostID)
-	if err != nil {
-		return err
-	}
-	secret.Data["ESXI_HOST_ADDRESS"] = []byte(address)
-	secret.Data["ESXI_HOST_USERNAME"] = user
-	secret.Data["ESXI_HOST_PASSWORD"] = password
-	hostSecret, err := r.hostSecret(r.hosts[hostID])
-	if err != nil {
-		return err
-	}
-	secret.Data["ESXI_HOST_INSECURE_SKIP_VERIFY"] = []byte(strconv.FormatBool(basecontroller.GetInsecureSkipVerifyFlag(hostSecret)))
-	if caCert, found := util.GetCACert(hostSecret); found {
-		secret.Data["ESXI_HOST_CA_CERT"] = caCert
-	}
-	return nil
-}
-
 // Find host CR secret. The returned secret carries the credentials a host
 // connection would use: the host secret's own values. Only the source
 // provider secret of an ESXi endpoint provider (sdkEndpoint=esxi) can
@@ -1829,7 +1741,13 @@ func (r *Builder) SupportsVolumePopulators() bool {
 
 // PopulatorVolumes creates PVC in case the their are needed for the disks
 // in context, and according to the offload plugin configuration in the StorageMap
-func (r *Builder) PopulatorVolumes(vmRef ref.Ref, annotations map[string]string, secretName string) (pvcs []*core.PersistentVolumeClaim, err error) {
+func (r *Builder) PopulatorVolumes(vmRef ref.Ref, annotations map[string]string, _ string) (pvcs []*core.PersistentVolumeClaim, err error) {
+	if err = r.ValidateOffload(); err != nil {
+		return
+	}
+	if _, err = r.offloadEndpoint(); err != nil {
+		return
+	}
 	vm := &model.VM{}
 	err = r.Source.Inventory.Find(vm, vmRef)
 	if err != nil {
@@ -1839,24 +1757,6 @@ func (r *Builder) PopulatorVolumes(vmRef ref.Ref, annotations map[string]string,
 	uuid := vm.UUID
 	if r.canUseInstanceUUID() && vm.InstanceUUID != "" {
 		uuid = vm.InstanceUUID
-	}
-
-	// Get a list of existing PVCs to avoid creating duplicates
-	pvcLabels := map[string]string{
-		"migration": string(r.Migration.UID),
-		"vmID":      vmRef.ID,
-	}
-	pvcList := &core.PersistentVolumeClaimList{}
-	err = r.Destination.List(
-		context.TODO(),
-		pvcList,
-		&client.ListOptions{
-			LabelSelector: labels.SelectorFromSet(pvcLabels),
-			Namespace:     r.Plan.Spec.TargetNamespace,
-		})
-	if err != nil {
-		err = liberr.Wrap(err)
-		return
 	}
 
 	if !r.shouldMigrateSharedDisks(vm) {
@@ -1927,7 +1827,7 @@ func (r *Builder) PopulatorVolumes(vmRef ref.Ref, annotations map[string]string,
 			}
 
 			diskSource := baseVolume(disk.File, r.Plan.IsWarm())
-			if r.diskHandledByCsiImport(pvcList, diskSource) {
+			if r.csiDisks[vmRef.ID][disk.Key] {
 				r.Log.Info("Skipping disk in PopulatorVolumes (already handled by CSI import)", "disk", disk.File, "key", disk.Key)
 				continue
 			}
@@ -2030,10 +1930,9 @@ func (r *Builder) PopulatorVolumes(vmRef ref.Ref, annotations map[string]string,
 					pvc.Spec.AccessModes = []core.PersistentVolumeAccessMode{core.ReadWriteMany}
 				}
 
-				if annotations == nil {
+				pvc.Annotations = maps.Clone(annotations)
+				if pvc.Annotations == nil {
 					pvc.Annotations = make(map[string]string)
-				} else {
-					pvc.Annotations = annotations
 				}
 				pvc.Annotations[planbase.AnnDiskSource] = baseVolume(disk.File, r.Plan.IsWarm())
 				pvc.Annotations["copy-offload"] = baseVolume(disk.File, r.Plan.IsWarm())
@@ -2083,101 +1982,17 @@ func (r *Builder) PopulatorVolumes(vmRef ref.Ref, annotations map[string]string,
 
 				// Update DataSourceRef to point to the volume populator
 				pvc.Spec.DataSourceRef.Name = populatorName
-				diskSecretName := fmt.Sprintf("%s-%d", secretName, diskIndex)
+				spec := api.VSphereXcopyVolumePopulatorSpec{
+					VmId:                 vmRef.ID,
+					VmdkPath:             diskSource,
+					StorageVendorProduct: string(storageVendorProduct),
+					PriorityClassName:    priorityClassName,
+				}
+				err = r.registerDisk(&pvc, spec, storageVendorSecretRef, disk.Key, migrationHosts)
+				if err != nil {
+					return nil, err
+				}
 				pvcs = append(pvcs, &pvc)
-
-				migrationHost := ""
-				if len(migrationHosts) > 0 {
-					i := rand.Intn(len(migrationHosts))
-					migrationHost = migrationHosts[i]
-				}
-				// The api clone method logs in to the host that runs the copy, so
-				// the secret below has to carry that one host's credentials. Pin
-				// the host here rather than letting the populator resolve it at
-				// run time: a vMotion in between would leave the populator
-				// holding credentials for a host it is not using.
-				if !nfsCopy && r.esxiCloneMethod() == api.ESXiCloneMethodAPI && migrationHost == "" {
-					migrationHost = vm.Host
-				}
-				vp := api.VSphereXcopyVolumePopulator{
-					ObjectMeta: metav1.ObjectMeta{
-						OwnerReferences: []metav1.OwnerReference{
-							{
-								APIVersion: "v1",
-								Kind:       "PersistentVolumeClaim",
-								Name:       pvc.Name,
-								UID:        pvc.UID,
-							},
-						},
-						Name:      populatorName,
-						Namespace: namespace,
-						Labels:    labels,
-					},
-					Spec: api.VSphereXcopyVolumePopulatorSpec{
-						VmId:                 vmRef.ID,
-						VmdkPath:             baseVolume(disk.File, r.Plan.IsWarm()),
-						SecretName:           diskSecretName,
-						StorageVendorProduct: string(storageVendorProduct),
-						MigrationHost:        migrationHost,
-						PriorityClassName:    priorityClassName,
-					},
-				}
-				createdPVC := &core.PersistentVolumeClaim{}
-				// Check if a PVC was created for the current disk
-				if !r.isPVCExistsInList(&pvc, pvcList) {
-					r.Log.Info("Creating pvc", "pvc", pvc)
-					err = r.Destination.Create(context.TODO(), &pvc, &client.CreateOptions{})
-					if err != nil {
-						if k8serr.IsAlreadyExists(err) {
-							r.Log.Info("PVC already exists in Kubernetes, skipping", "pvcName", pvc.Name)
-							continue
-						}
-						return nil, err
-					}
-				}
-				// Fetch the PVC back to get the UID assigned by Kubernetes
-				err = r.Destination.Get(context.TODO(), client.ObjectKey{
-					Namespace: pvc.Namespace,
-					Name:      pvc.Name,
-				}, createdPVC)
-				if err != nil {
-					return nil, err
-				}
-
-				vp.OwnerReferences[0].UID = createdPVC.UID
-				err = r.mergeSecrets(secretName, namespace, storageVendorSecretRef, r.Source.Provider.Namespace, diskSecretName, createdPVC, migrationHost, nfsCopy)
-				if err != nil {
-					return nil, fmt.Errorf("failed to merge secrets for populators %w", err)
-				}
-
-				r.Log.Info("Ensuring a populator service account")
-				err = r.ensurePopulatorServiceAccount(namespace)
-				if err != nil {
-					return nil, err
-				}
-				err = r.ensureXCopyVolumePopulator(&vp)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
-		if len(pvcs) > 0 {
-			secret := &core.Secret{}
-			err = r.Destination.Get(context.TODO(), client.ObjectKey{
-				Namespace: r.Plan.Spec.TargetNamespace,
-				Name:      secretName,
-			}, secret)
-			if err != nil {
-				return nil, err
-			}
-			err := controllerutil.SetOwnerReference(pvcs[0], secret, r.Scheme())
-			if err != nil {
-				r.Log.Error(err, "Failed to set pvc as owner reference for migration secret '%s'", secret.Name)
-			} else {
-				err = r.Destination.Update(context.TODO(), secret)
-				if err != nil {
-					r.Log.Error(err, "Failed to update migration secret '%s' with owner reference", secret.Name)
-				}
 			}
 		}
 	}
@@ -2193,14 +2008,14 @@ func (r *Builder) lookupDatastoreNAA(ds *model.Datastore, cache map[string]strin
 	}
 	vsphereClient := &Client{Context: r.Context}
 	if err := vsphereClient.connect(); err != nil {
-		r.Log.Error(err, "failed to connect to vSphere client, continue without storage affinity label")
+		r.Log.Info("Unable to connect for datastore lookup, continuing without storage affinity")
 		cache[ds.ID] = ""
 		return ""
 	}
 	defer vsphereClient.Close()
 	naa, err := vsphereClient.getNAAFromDatastore(context.TODO(), ref.Ref{ID: ds.ID, Name: ds.Name})
 	if err != nil {
-		r.Log.Error(err, "failed to get NAA from datastore, continue without storage affinity label", "datastore", ds.Name)
+		r.Log.Info("No datastore NAA available, continuing without storage affinity", "datastore", ds.Name)
 	}
 	cache[ds.ID] = naa
 	return naa
@@ -2223,6 +2038,9 @@ func (r *Builder) buildCsiImportPVC(
 	}
 
 	if err := r.ValidateOffload(); err != nil {
+		return nil, err
+	}
+	if _, err := r.offloadEndpoint(); err != nil {
 		return nil, err
 	}
 	csiCfg := mapped.OffloadPlugin.CsiVolumeImport
@@ -2263,6 +2081,9 @@ func (r *Builder) buildCsiImportPVC(
 	}, storageSecret); err != nil {
 		return nil, liberr.Wrap(err, "secretRef", csiCfg.SecretRef)
 	}
+	if storageSecret.DeletionTimestamp != nil || !validArrayEndpoint(string(storageSecret.Data["STORAGE_HOSTNAME"])) {
+		return nil, liberr.New("invalid approved CSI import endpoint")
+	}
 	// Instantiate vendor plugin (xcopy pattern: switch in newCsiImportPlugin creates concrete type)
 	plugin, err := newCsiImportPlugin(csiCfg.StorageVendorProduct, storageSecret.Data, r.Destination.Client, mapped.Destination.StorageClass)
 	if err != nil {
@@ -2272,13 +2093,13 @@ func (r *Builder) buildCsiImportPVC(
 	r.Log.V(2).Info("CSI import: resolving vendor annotations", "disk", disk.File, "type", diskType, "deviceName", backing.DeviceName)
 	vendorAnnotations, err := plugin.Resolve(backing)
 	if err != nil {
-		return nil, liberr.Wrap(err, "disk", disk.File)
+		return nil, liberr.New("CSI import failed to resolve backing volume", "disk", disk.File)
 	}
 	if vendorAnnotations == nil {
 		r.Log.Info("CSI import: vendor cannot handle this disk, deferring to other migration paths", "disk", disk.File)
 		return nil, nil //nolint:nilnil
 	}
-	r.Log.V(2).Info("CSI import: vendor resolution succeeded", "annotations", vendorAnnotations)
+	r.Log.V(2).Info("CSI import: vendor resolution succeeded")
 
 	// Merge annotations: forklift tracking first, then vendor (vendor wins on collision)
 	// AnnDiskSource must match the task name (vSphere disk file) for GetPopulatorTaskName
@@ -2625,153 +2446,6 @@ func (r *Builder) getNetworkNameTemplate(vm *model.VM) string {
 	return ""
 }
 
-// MergeSecrets merges the storage vendor secret into the migration secret
-func (r *Builder) mergeSecrets(migrationSecret, migrationSecretNS, storageVendorSecret, storageVendorSecretNS, diskSecretName string, pvc *core.PersistentVolumeClaim, migrationHostID string, nfsCopy bool) error {
-	baseMigrationSecret := &core.Secret{}
-	if err := r.Destination.Get(context.Background(), client.ObjectKey{
-		Name:      migrationSecret,
-		Namespace: migrationSecretNS,
-	}, baseMigrationSecret); err != nil {
-		return fmt.Errorf("failed to get base migration secret: %w", err)
-	}
-
-	dst := &core.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      diskSecretName,
-			Namespace: migrationSecretNS,
-			Labels: map[string]string{
-				"migration": string(r.Migration.UID),
-				"plan":      string(r.Plan.GetUID()),
-				"vmID":      pvc.Labels["vmID"],
-			},
-		},
-		Data: make(map[string][]byte),
-	}
-
-	maps.Copy(dst.Data, baseMigrationSecret.Data)
-
-	src := &core.Secret{}
-	if err := r.Destination.Get(context.Background(), client.ObjectKey{
-		Name:      storageVendorSecret,
-		Namespace: storageVendorSecretNS,
-	},
-		src); err != nil {
-		return fmt.Errorf("failed to get storage secret: %w", err)
-	}
-
-	if dst.Data == nil {
-		dst.Data = make(map[string][]byte)
-	}
-	for key, value := range src.Data {
-		if _, exists := dst.Data[key]; exists {
-			r.Log.Info(fmt.Sprintf("secret key %s is going to be overriden in secret %s", key, dst.Name))
-		}
-		dst.Data[key] = value
-	}
-
-	for key, value := range baseMigrationSecret.Data {
-		switch key {
-		case "user":
-			dst.Data["GOVMOMI_USERNAME"] = value
-			dst.Data["accessKeyId"] = value
-		case "password":
-			dst.Data["GOVMOMI_PASSWORD"] = value
-			dst.Data["secretKey"] = value
-		case "insecureSkipVerify":
-			dst.Data["GOVMOMI_INSECURE"] = value
-		}
-	}
-
-	// Map storage vendor keys to the env var names the populator expects.
-	// Uses src.Data (the vendor secret) to avoid picking up overwritten
-	// keys from dst.Data.
-	for key, value := range src.Data {
-		switch key {
-		case "management_address":
-			dst.Data["STORAGE_HOSTNAME"] = value
-		case "username":
-			dst.Data["STORAGE_USERNAME"] = value
-		case "password":
-			dst.Data["STORAGE_PASSWORD"] = value
-		}
-	}
-
-	// Always derive GOVMOMI_HOSTNAME from the provider spec, which is the
-	// authoritative source for the vCenter URL.
-	providerURL := r.Source.Provider.Spec.URL
-	if providerURL == "" {
-		return fmt.Errorf("provider %s/%s has an empty spec.url", r.Source.Provider.Namespace, r.Source.Provider.Name)
-	}
-	h, err := liburl.Parse(providerURL)
-	if err != nil {
-		dst.Data["GOVMOMI_HOSTNAME"] = []byte(providerURL)
-	} else {
-		dst.Data["GOVMOMI_HOSTNAME"] = []byte(h.Hostname())
-	}
-
-	// NFS copies on the storage array and does not use an ESXi clone transport.
-	if nfsCopy {
-		delete(dst.Data, "ESXI_CLONE_METHOD")
-	} else if esxiCloneMethod, ok := r.Source.Provider.Spec.Settings[api.ESXiCloneMethod]; ok {
-		dst.Data["ESXI_CLONE_METHOD"] = []byte(esxiCloneMethod)
-	}
-
-	// The api clone method issues CopyVirtualDisk against the ESXi host itself,
-	// so it needs that host's credentials; the vCenter credentials above are not
-	// enough. Plan validation reports the same problem as a Critical condition
-	// before the migration starts, so reaching this error means the Host CR went
-	// away after the plan was validated.
-	if !nfsCopy && r.esxiCloneMethod() == api.ESXiCloneMethodAPI {
-		if err := r.addHostCredentialsToSecret(dst, migrationHostID); err != nil {
-			return err
-		}
-	}
-
-	// Add controller-level settings for host leases (copy offload)
-	if settings.Settings.HostLeaseNamespace != "" {
-		dst.Data["HOST_LEASE_NAMESPACE"] = []byte(settings.Settings.HostLeaseNamespace)
-	}
-	if settings.Settings.HostLeaseDurationSeconds != "" {
-		dst.Data["HOST_LEASE_DURATION_SECONDS"] = []byte(settings.Settings.HostLeaseDurationSeconds)
-	}
-
-	// Add SSH keys for vSphere providers
-	if r.Source.Provider.Type() == api.VSphere {
-		err := r.addSSHKeysToSecret(dst)
-		if err != nil {
-			r.Log.Error(err, "Failed to add SSH keys to secret", "secret", dst.Name)
-			// Continue without SSH keys - this will fall back to VIB method or fail gracefully
-		}
-	}
-
-	if err := controllerutil.SetOwnerReference(pvc, dst, r.Scheme()); err != nil {
-		return fmt.Errorf("failed to set owner reference: %w", err)
-	}
-
-	existing := &core.Secret{}
-	if err := r.Destination.Get(context.Background(), client.ObjectKey{
-		Name:      diskSecretName,
-		Namespace: migrationSecretNS,
-	}, existing); err != nil {
-		if !k8serr.IsNotFound(err) {
-			return fmt.Errorf("failed to get disk secret: %w", err)
-		}
-		if err := r.Destination.Create(context.Background(), dst); err != nil {
-			return fmt.Errorf("failed to create disk secret: %w", err)
-		}
-	} else {
-		maps.Copy(existing.Data, dst.Data)
-		if err := controllerutil.SetOwnerReference(pvc, existing, r.Scheme()); err != nil {
-			return fmt.Errorf("failed to set owner reference: %w", err)
-		}
-		if err := r.Destination.Update(context.Background(), existing); err != nil {
-			return fmt.Errorf("failed to update disk secret: %w", err)
-		}
-	}
-
-	return nil
-}
-
 func (r *Builder) ensurePopulatorServiceAccount(namespace string) error {
 	r.Log.Info("Ensuring a ServiceAccount for the volume-populator SA")
 	sa := core.ServiceAccount{
@@ -2972,114 +2646,10 @@ const (
 	storageArraySecretNSName = "openshift-mtv"
 )
 
-// addSSHKeysToSecret adds SSH keys from provider controller to the migration secret
-func (r *Builder) addSSHKeysToSecret(secret *core.Secret) error {
-	// Generate secret names based on provider name
-	providerName := r.Source.Provider.Name
-	if providerName == "" {
-		return fmt.Errorf("provider name is empty")
-	}
-
-	privateSecretName, err := util.GenerateSSHPrivateSecretName(providerName)
-	if err != nil {
-		return fmt.Errorf("error generating private ssh key %v", err)
-	}
-	publicSecretName, err := util.GenerateSSHPublicSecretName(providerName)
-	if err != nil {
-		return fmt.Errorf("error generating public ssh key %v", err)
-	}
-	// Get SSH private key
-	privateSecret := &core.Secret{}
-	err = r.Get(context.Background(), client.ObjectKey{
-		Name:      privateSecretName,
-		Namespace: r.Source.Provider.Namespace,
-	}, privateSecret)
-	if err != nil {
-		return fmt.Errorf("failed to get SSH private key secret %s: %w", privateSecretName, err)
-	}
-
-	// Get SSH public key
-	publicSecret := &core.Secret{}
-	err = r.Get(context.Background(), client.ObjectKey{
-		Name:      publicSecretName,
-		Namespace: r.Source.Provider.Namespace,
-	}, publicSecret)
-	if err != nil {
-		return fmt.Errorf("failed to get SSH public key secret %s: %w", publicSecretName, err)
-	}
-
-	// Add SSH keys to the migration secret as base64-encoded environment variables
-	if privateKeyData, found := privateSecret.Data["private-key"]; found {
-		secret.Data["SSH_PRIVATE_KEY"] = []byte(base64.StdEncoding.EncodeToString(privateKeyData))
-	} else {
-		return fmt.Errorf("private key not found in secret %s", privateSecretName)
-	}
-
-	if publicKeyData, found := publicSecret.Data["public-key"]; found {
-		secret.Data["SSH_PUBLIC_KEY"] = []byte(base64.StdEncoding.EncodeToString(publicKeyData))
-	} else {
-		return fmt.Errorf("public key not found in secret %s", publicSecretName)
-	}
-
-	r.Log.Info("SSH keys added to migration secret", "secret", secret.Name)
-	return nil
-}
-
-func (r *Builder) isPVCExistsInList(pvc *core.PersistentVolumeClaim, pvcList *core.PersistentVolumeClaimList) bool {
-	return r.findExistingPVCInList(pvc, pvcList) != nil
-}
-
-func (r *Builder) findExistingPVCInList(pvc *core.PersistentVolumeClaim, pvcList *core.PersistentVolumeClaimList) *core.PersistentVolumeClaim {
-	pvcIdentifier := r.ResolvePersistentVolumeClaimIdentifier(pvc)
-	if pvcIdentifier == "" {
-		return nil
-	}
-	for i := range pvcList.Items {
-		item := &pvcList.Items[i]
-		if r.ResolvePersistentVolumeClaimIdentifier(item) == pvcIdentifier {
-			return item
-		}
-	}
-	return nil
-}
-
-func (r *Builder) diskHandledByCsiImport(pvcList *core.PersistentVolumeClaimList, diskSource string) bool {
-	for i := range pvcList.Items {
-		pvc := &pvcList.Items[i]
-		if pvc.Annotations[planbase.AnnDiskSource] == diskSource &&
-			pvc.Annotations[planbase.AnnCopyMethod] == planbase.CopyMethodCsiImport {
-			return true
-		}
-	}
-	return false
-}
-
 func (r *Builder) generatePopulatorSuffix(migrationUID, vmID string, diskKey int32, diskFile string, diskIndex int) string {
 	input := fmt.Sprintf("%s-%s-%d-%s-%d", migrationUID, vmID, diskKey, diskFile, diskIndex)
 	hash := sha256.Sum256([]byte(input))
 	return hex.EncodeToString(hash[:])[:8]
-}
-
-func (r *Builder) ensureXCopyVolumePopulator(vp *api.VSphereXcopyVolumePopulator) error {
-	existingPopulator := &api.VSphereXcopyVolumePopulator{}
-	err := r.Destination.Get(context.TODO(), client.ObjectKey{
-		Namespace: vp.Namespace,
-		Name:      vp.Name,
-	}, existingPopulator)
-	if err != nil {
-		if k8serr.IsNotFound(err) {
-			r.Log.Info("Creating the populator resource", "VSphereXcopyVolumePopulator", vp.Name, "namespace", vp.Namespace)
-			err = r.Destination.Create(context.TODO(), vp, &client.CreateOptions{})
-			if err != nil {
-				return err
-			}
-		} else {
-			return err
-		}
-	} else {
-		r.Log.Info("Populator already exists", "populator", vp.Name, "namespace", vp.Namespace)
-	}
-	return nil
 }
 
 // CsiImportPVCs creates PVCs for disks that have CsiVolumeImport configured.
@@ -3100,6 +2670,10 @@ func (r *Builder) CsiImportPVCs(vmRef ref.Ref, pvcLabels map[string]string) (pvc
 		return
 	}
 
+	if r.csiDisks == nil {
+		r.csiDisks = make(map[string]map[int32]bool)
+	}
+	r.csiDisks[vmRef.ID] = make(map[int32]bool)
 	disks := vm.SortedDisksAsVmware()
 	for diskIndex, disk := range disks {
 		mapped, found := dsMap[disk.Datastore.ID]
@@ -3116,6 +2690,7 @@ func (r *Builder) CsiImportPVCs(vmRef ref.Ref, pvcLabels map[string]string) (pvc
 			return
 		}
 		if pvc != nil {
+			r.csiDisks[vmRef.ID][disk.Key] = true
 			pvcs = append(pvcs, *pvc)
 		}
 	}

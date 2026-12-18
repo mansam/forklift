@@ -1,6 +1,9 @@
 package main
 
 import (
+	"flag"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -108,5 +111,23 @@ func TestEmptyToken(t *testing.T) {
 	err = validateStorageAuthentication("", "", "")
 	if err == nil {
 		t.Error("expected error with empty token and no username/password")
+	}
+}
+
+func TestHelpHidesCredentials(t *testing.T) {
+	if os.Getenv("OFFLOAD_TEST_HELP") == "true" {
+		os.Args = []string{"worker", "-h"}
+		flag.CommandLine = flag.NewFlagSet("worker", flag.ExitOnError)
+		handleArgs()
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelpHidesCredentials$")
+	cmd.Env = append(os.Environ(), "OFFLOAD_TEST_HELP=true", "STORAGE_PASSWORD=synthetic-password", "GOVMOMI_PASSWORD=synthetic-password", "ESXI_HOST_PASSWORD=synthetic-password", "STORAGE_TOKEN=synthetic-token")
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "-storage-password") {
+		t.Fatal("expected worker help")
+	}
+	if strings.Contains(string(out), "synthetic-") {
+		t.Fatal("worker help exposes credential defaults")
 	}
 }
