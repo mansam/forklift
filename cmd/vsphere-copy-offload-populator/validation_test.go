@@ -131,3 +131,28 @@ func TestHelpHidesCredentials(t *testing.T) {
 		t.Fatal("worker help exposes credential defaults")
 	}
 }
+
+func TestFlashSystemArgs(t *testing.T) {
+	if mode := os.Getenv("OFFLOAD_TEST_FLASH"); mode != "" {
+		os.Args = []string{"worker", "--target-volume=eyJuYW1lIjoicHYiLCJ2b2x1bWVIYW5kbGUiOiJpZCJ9", "--source-vm-id=vm", "--source-vmdk=disk", "--storage-vendor-product=flashsystem"}
+		if mode == "cert" {
+			os.Args = append(os.Args, "--standalone-flashsystem")
+		}
+		flag.CommandLine = flag.NewFlagSet("worker", flag.ExitOnError)
+		handleArgs()
+		return
+	}
+	for _, mode := range []string{"managed", "unexpected-password", "cert"} {
+		t.Run(mode, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestFlashSystemArgs$")
+			cmd.Env = []string{"OFFLOAD_TEST_FLASH=" + mode, "GOVMOMI_HOSTNAME=example", "GOVMOMI_USERNAME=user", "GOVMOMI_PASSWORD=fixture", "STORAGE_HOSTNAME=array"}
+			if mode != "managed" {
+				cmd.Env = append(cmd.Env, "STORAGE_USERNAME=synthetic-account", "STORAGE_PASSWORD=synthetic-password")
+			}
+			data, err := cmd.CombinedOutput()
+			if (err != nil) != (mode == "unexpected-password") || strings.Contains(string(data), "synthetic-") {
+				t.Fatal("unexpected FlashSystem authentication mode or credential output")
+			}
+		})
+	}
+}

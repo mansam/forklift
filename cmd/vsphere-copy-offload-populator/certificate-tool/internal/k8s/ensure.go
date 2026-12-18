@@ -168,6 +168,9 @@ func EnsurePopulatorPod(ctx context.Context, clientset kubernetes.Interface, nam
 			},
 		}
 		worker := &pod.Spec.Containers[0]
+		if storageVendorProduct == "flashsystem" {
+			worker.Args = append(worker.Args, "--standalone-flashsystem")
+		}
 		if ptr.Deref(claim.Spec.VolumeMode, corev1.PersistentVolumeFilesystem) == corev1.PersistentVolumeBlock {
 			worker.Env = []corev1.EnvVar{{Name: "HOST_LEASE_NAMESPACE", Value: namespace}}
 			worker.VolumeDevices = []corev1.VolumeDevice{{Name: "target", DevicePath: "/dev/block"}}

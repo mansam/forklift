@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/kubev2v/forklift/cmd/vsphere-copy-offload-populator/internal/logger"
+	auth "github.com/kubev2v/forklift/pkg/storage/flashsystem"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -41,7 +42,7 @@ func TestMultiHostMappingRetriesSCSIConflict(t *testing.T) {
 		return &http.Response{StatusCode: status, Status: http.StatusText(status), Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
 	})
 	log := logger.New("test")
-	c := FlashSystemClonner{api: &FlashSystemAPIClient{ManagementIP: "test", httpClient: &http.Client{Transport: transport}, log: log}, log: log}
+	c := FlashSystemClonner{api: testClient(transport), log: log}
 	if err := c.mapMultiHostVolume("/mkvdiskhostmap/1", "host", "1"); err != nil {
 		t.Fatal(err)
 	}
@@ -69,8 +70,8 @@ func TestMultiHostMappingDoesNotRetryOtherConflicts(t *testing.T) {
 		return &http.Response{StatusCode: status, Status: http.StatusText(status), Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
 	})
 	log := logger.New("test")
-	c := FlashSystemClonner{api: &FlashSystemAPIClient{ManagementIP: "test", httpClient: &http.Client{Transport: transport}, log: log}, log: log}
-	if err := c.mapMultiHostVolume("/mkvdiskhostmap/1", "host", "1"); err == nil || !strings.Contains(err.Error(), "another error") {
+	c := FlashSystemClonner{api: testClient(transport), log: log}
+	if err := c.mapMultiHostVolume("/mkvdiskhostmap/1", "host", "1"); err == nil || !strings.Contains(err.Error(), "HTTP 409") || strings.Contains(err.Error(), "another error") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if requests != 2 {
@@ -100,7 +101,7 @@ func TestMultiHostMappingUsesRefreshedSCSIIDs(t *testing.T) {
 		return &http.Response{StatusCode: status, Status: http.StatusText(status), Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
 	})
 	log := logger.New("test")
-	c := FlashSystemClonner{api: &FlashSystemAPIClient{ManagementIP: "test", httpClient: &http.Client{Transport: transport}, log: log}, log: log}
+	c := FlashSystemClonner{api: testClient(transport), log: log}
 	if err := c.mapMultiHostVolume("/mkvdiskhostmap/1", "host", "1"); err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +124,7 @@ func TestMultiHostMappingStopsAfterPersistentSCSIConflicts(t *testing.T) {
 		return &http.Response{StatusCode: status, Status: http.StatusText(status), Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
 	})
 	log := logger.New("test")
-	c := FlashSystemClonner{api: &FlashSystemAPIClient{ManagementIP: "test", httpClient: &http.Client{Transport: transport}, log: log}, log: log}
+	c := FlashSystemClonner{api: testClient(transport), log: log}
 	err := c.mapMultiHostVolumeWithSleep("/mkvdiskhostmap/1", "host", "1", func(delay time.Duration) {
 		delays = append(delays, delay)
 	})
@@ -135,5 +136,12 @@ func TestMultiHostMappingStopsAfterPersistentSCSIConflicts(t *testing.T) {
 	}
 	if len(delays) != 5 {
 		t.Fatalf("got %d backoff delays, want 5", len(delays))
+	}
+}
+
+func testClient(transport http.RoundTripper) *FlashSystemAPIClient {
+	return &FlashSystemAPIClient{
+		baseURL: "https://test:7443/rest/v1", httpClient: &http.Client{Transport: transport}, log: logger.New("test"),
+		session: func(int64) (auth.Session, error) { return auth.Session{Generation: 1, Token: "fixture"}, nil },
 	}
 }

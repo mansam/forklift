@@ -141,3 +141,20 @@ func TestFixtureWorkerRole(t *testing.T) {
 		t.Fatal("certification worker should only have namespaced host lease access")
 	}
 }
+
+func TestFlashSystemStandalone(t *testing.T) {
+	ctx := context.Background()
+	claim, pv, sc := fixture()
+	client := fake.NewSimpleClientset(claim, pv, sc)
+	err := k8s.EnsurePopulatorPod(ctx, client, "cert", "copy", "worker", "test", utils.VM{}, "flashsystem", "fixture", "array")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod, err := client.CoreV1().Pods("cert").Get(ctx, "copy", meta.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(pod.Spec.Containers[0].Args, "--standalone-flashsystem") {
+		t.Fatal("certification launcher must explicitly select its standalone login")
+	}
+}

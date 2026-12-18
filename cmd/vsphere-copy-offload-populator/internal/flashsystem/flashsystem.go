@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	crand "crypto/rand"
-	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,6 +19,7 @@ import (
 	"github.com/kubev2v/forklift/cmd/vsphere-copy-offload-populator/internal/logger"
 	"github.com/kubev2v/forklift/cmd/vsphere-copy-offload-populator/internal/populator"
 	"github.com/kubev2v/forklift/cmd/vsphere-copy-offload-populator/internal/vmware"
+	auth "github.com/kubev2v/forklift/pkg/storage/flashsystem"
 	"k8s.io/klog/v2"
 )
 
@@ -64,11 +66,6 @@ func extractWWPNsFromFCFormat(fcStrings []string, log klog.Logger) []string {
 	return wwpns
 }
 
-// AuthResponse models the JSON response from the /auth endpoint.
-type AuthResponse struct {
-	Token string `json:"token"`
-}
-
 type FlashSystemHost struct {
 	ID     string `json:"id"`
 	Name   string `json:"name"`
@@ -104,245 +101,86 @@ type FlashSystemInfo struct {
 }
 
 // FlashSystemAPIClient handles communication with the FlashSystem REST API.
+
 type FlashSystemAPIClient struct {
-	ManagementIP string
-	httpClient   *http.Client
-	authToken    string // Session token from /auth
-	username     string // Store for re-authentication
-	password     string // Store for re-authentication
-	tokenCache   TokenCache
-	log          klog.Logger
+	baseURL    string
+	httpClient *http.Client
+	session    func(int64) (auth.Session, error)
+	log        klog.Logger
 }
 
-// NewFlashSystemAPIClient creates and authenticates a new API client.
-// If tokenCache is provided, the client will try to use a cached token before authenticating,
-// and will save new tokens to the cache after authentication.
-func NewFlashSystemAPIClient(managementIP, username, password string, sslSkipVerify bool, tokenCache TokenCache) (*FlashSystemAPIClient, error) {
-	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: sslSkipVerify},
-	}
-	httpClient := &http.Client{
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		Transport:     transport, Timeout: time.Second * 60}
-
-	client := &FlashSystemAPIClient{
-		ManagementIP: managementIP,
-		httpClient:   httpClient,
-		username:     username,
-		password:     password,
-		tokenCache:   tokenCache,
-		log:          logger.New("flashsystem"),
-	}
-
-	if tokenCache != nil {
-		if cached, err := tokenCache.ReadToken(); err == nil && cached != "" {
-			client.log.Info("using cached FlashSystem auth token from shared secret")
-			client.authToken = cached
-			return client, nil
-		}
-	}
-
-	if err := client.authenticateAndCache(); err != nil {
-		return nil, fmt.Errorf("initial authentication failed: %w", err)
-	}
-
-	return client, nil
-}
-
-// authenticate handles authentication with retry on 429 (Too Many Requests).
-// Uses exponential backoff + jitter to spread concurrent re-auth attempts.
-func (c *FlashSystemAPIClient) authenticate() error {
-	var lastStatus int
-	var lastErr error
-	for attempt := 0; attempt <= 3; attempt++ {
-		if attempt > 0 {
-			jitterMs, _ := crand.Int(crand.Reader, big.NewInt(500))
-			backoff := time.Duration(1<<uint(attempt-1))*time.Second +
-				time.Duration(jitterMs.Int64())*time.Millisecond
-			c.log.Info("auth rate limited (429), retrying", "attempt", attempt, "backoff", backoff)
-			time.Sleep(backoff)
-		}
-
-		lastStatus, lastErr = c.doAuthenticate()
-		if lastErr == nil {
-			return nil
-		}
-		if lastStatus != http.StatusTooManyRequests {
-			return lastErr
-		}
-	}
-	return lastErr
-}
-
-func (c *FlashSystemAPIClient) doAuthenticate() (int, error) {
-	authURL := fmt.Sprintf("https://%s:7443/rest/v1/auth", c.ManagementIP)
-
-	req, err := http.NewRequest("POST", authURL, bytes.NewBuffer([]byte{}))
+// NewFlashSystemAPIClient uses only the assigned session file.
+func NewFlashSystemAPIClient(host string, skip bool, projection *Projection) (client *FlashSystemAPIClient, err error) {
+	c, err := auth.New(host, skip)
 	if err != nil {
-		return 0, fmt.Errorf("failed to create auth request: %w", err)
+		return nil, err
 	}
-
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("X-Auth-Username", c.username)
-	req.Header.Set("X-Auth-Password", c.password)
-
-	c.log.V(2).Info("authenticating with FlashSystem", "host", c.ManagementIP)
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return 0, fmt.Errorf("failed to send auth request to FlashSystem: %w", err)
+	if projection == nil || projection.Report == nil {
+		return nil, errors.New("missing FlashSystem session projection")
 	}
-	defer resp.Body.Close()
-
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return resp.StatusCode, fmt.Errorf("failed to read auth response body: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return resp.StatusCode, fmt.Errorf("FlashSystem authentication failed. Status: %s, Body: %s", resp.Status, string(bodyBytes))
-	}
-
-	var authResp AuthResponse
-	if err := json.Unmarshal(bodyBytes, &authResp); err != nil {
-		return resp.StatusCode, fmt.Errorf("failed to unmarshal auth token response: %w. Body: %s", err, string(bodyBytes))
-	}
-
-	if authResp.Token == "" {
-		return resp.StatusCode, fmt.Errorf("FlashSystem authentication successful but no token found in response")
-	}
-
-	c.authToken = authResp.Token
-
-	c.log.V(2).Info("Successfully authenticated with FlashSystem and obtained session token.")
-	return resp.StatusCode, nil
+	return &FlashSystemAPIClient{baseURL: c.BaseURL, httpClient: c.HTTP, session: projection.read, log: logger.New("flashsystem")}, nil
 }
 
-func (c *FlashSystemAPIClient) authenticateAndCache() error {
-	if err := c.authenticate(); err != nil {
-		return err
-	}
-	if c.tokenCache != nil {
-		if err := c.tokenCache.WriteToken(c.authToken); err != nil {
-			c.log.Info("failed to cache auth token in shared secret (non-fatal)", "error", err)
-		}
-	}
-	return nil
-}
-
-// refreshToken tries to get a fresh token without hitting the auth endpoint.
-// Checks the cache first (another pod may have already refreshed), then
-// uses jitter before re-authenticating to avoid simultaneous auth storms.
-func (c *FlashSystemAPIClient) refreshToken() error {
-	if c.tokenCache == nil {
-		return c.authenticateAndCache()
-	}
-
-	if cached, err := c.tokenCache.ReadToken(); err == nil && cached != "" && cached != c.authToken {
-		c.log.Info("using refreshed token from shared secret (another pod already re-authenticated)")
-		c.authToken = cached
-		return nil
-	}
-
-	jitterMs, _ := crand.Int(crand.Reader, big.NewInt(900))
-	jitter := time.Duration(100+jitterMs.Int64()) * time.Millisecond
-	c.log.Info("waiting before re-authentication", "jitter", jitter)
-	time.Sleep(jitter)
-
-	if cached, err := c.tokenCache.ReadToken(); err == nil && cached != "" && cached != c.authToken {
-		c.log.Info("using refreshed token from shared secret after jitter")
-		c.authToken = cached
-		return nil
-	}
-
-	return c.authenticateAndCache()
-}
-
-// makeRequest is a helper to make authenticated HTTP requests with automatic token refresh.
+// An explicit 401/403 is the only reason to replay an operation. A transport
+// failure can mean the operation already completed on the array.
 func (c *FlashSystemAPIClient) makeRequest(method, path string, payload interface{}) ([]byte, int, error) {
-	// Try the request first, and handle 403 (token expiry) by re-authenticating
-	respBodyBytes, statusCode, err := c.doRequest(method, path, payload)
-
-	if statusCode == http.StatusForbidden || statusCode == http.StatusUnauthorized {
-		c.log.Info("received auth error, refreshing token", "status", statusCode)
-		if refreshErr := c.refreshToken(); refreshErr != nil {
-			return nil, statusCode, fmt.Errorf("token refresh failed: %w", refreshErr)
-		}
-		return c.doRequest(method, path, payload)
+	session, err := c.session(0)
+	if err != nil {
+		return nil, 0, err
 	}
-
-	return respBodyBytes, statusCode, err
+	body, status, err := c.doRequest(method, path, payload, session.Token)
+	if status != http.StatusForbidden && status != http.StatusUnauthorized {
+		return body, status, err
+	}
+	session, err = c.session(session.Generation)
+	if err != nil {
+		return nil, status, err
+	}
+	return c.doRequest(method, path, payload, session.Token)
 }
 
 // doRequest performs the actual HTTP request
-func (c *FlashSystemAPIClient) doRequest(method, path string, payload interface{}) ([]byte, int, error) {
-	fullURL := fmt.Sprintf("https://%s:7443/rest/v1%s", c.ManagementIP, path)
-	c.log.V(2).Info("API request", "method", method, "url", fullURL)
+func (c *FlashSystemAPIClient) doRequest(method, path string, payload interface{}, token string) ([]byte, int, error) {
+	fullURL := c.baseURL + path
 
-	var reqBody *bytes.Buffer
+	var body io.Reader
 	if payload != nil {
-		jsonPayload, err := json.Marshal(payload)
+		data, err := json.Marshal(payload)
 		if err != nil {
-			return nil, 0, fmt.Errorf("failed to marshal payload for %s: %w", fullURL, err)
+			return nil, 0, errors.New("invalid FlashSystem request")
 		}
-		reqBody = bytes.NewBuffer(jsonPayload)
-		c.log.V(2).Info("request payload", "json", string(jsonPayload))
-	} else {
-		reqBody = bytes.NewBuffer([]byte{})
+		body = bytes.NewReader(data)
 	}
-
-	req, err := http.NewRequest(method, fullURL, reqBody)
+	req, err := http.NewRequest(method, fullURL, body)
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to create request for %s: %w", fullURL, err)
+		return nil, 0, errors.New("invalid FlashSystem request")
 	}
-
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("X-Auth-Token", c.authToken)
-
+	req.Header.Set("X-Auth-Token", token)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("request to %s failed: %w", fullURL, err)
+		return nil, 0, errors.New("FlashSystem request failed")
 	}
-	defer resp.Body.Close()
-
-	respBodyBytes, readErr := io.ReadAll(resp.Body)
-	if readErr != nil {
-		return nil, resp.StatusCode, fmt.Errorf("failed to read response body from %s: %w", fullURL, readErr)
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, 0, errors.New("unable to read FlashSystem response")
 	}
-
-	c.log.V(2).Info("response received", "status", resp.Status, "body", string(respBodyBytes))
-
-	// Enhanced error handling based on IBM Storage Virtualize API status codes
-	if resp.StatusCode >= 400 {
-		return respBodyBytes, resp.StatusCode, c.handleAPIError(resp.StatusCode, string(respBodyBytes), fullURL)
+	if resp.StatusCode >= 300 {
+		// Only these documented conflict codes affect copy recovery. Avoid
+		// returning arbitrary array messages, including echoed request headers.
+		for _, code := range []string{flashSystemAlreadyMappedToHost, flashSystemMappedToOtherHost, flashSystemSCSIIDInUse, "CMMVC5907E", "CMMVC5903E"} {
+			if bytes.Contains(data, []byte(code)) {
+				return nil, resp.StatusCode, fmt.Errorf("FlashSystem HTTP %d (%s)", resp.StatusCode, code)
+			}
+		}
+		return nil, resp.StatusCode, fmt.Errorf("FlashSystem HTTP %d", resp.StatusCode)
 	}
-
-	return respBodyBytes, resp.StatusCode, nil
-}
-
-// handleAPIError provides enhanced error handling for different HTTP status codes
-func (c *FlashSystemAPIClient) handleAPIError(statusCode int, body, url string) error {
-	switch statusCode {
-	case http.StatusBadRequest: // 400
-		return fmt.Errorf("bad request to %s: %s", url, body)
-	case http.StatusUnauthorized: // 401
-		return fmt.Errorf("unauthorized request to %s - check credentials: %s", url, body)
-	case http.StatusForbidden: // 403
-		return fmt.Errorf("forbidden request to %s - token expired or insufficient permissions: %s", url, body)
-	case http.StatusNotFound: // 404
-		return fmt.Errorf("resource not found at %s: %s", url, body)
-	case http.StatusConflict: // 409
-		return fmt.Errorf("conflict at %s - resource may already exist: %s", url, body)
-	case http.StatusTooManyRequests: // 429
-		return fmt.Errorf("too many requests to %s - rate limited: %s", url, body)
-	case http.StatusInternalServerError: // 500
-		return fmt.Errorf("internal server error at %s: %s", url, body)
-	case http.StatusBadGateway: // 502
-		return fmt.Errorf("bad gateway error at %s: %s", url, body)
-	default:
-		return fmt.Errorf("HTTP %d error at %s: %s", statusCode, url, body)
+	if bytes.Contains(data, []byte(token)) {
+		return nil, 0, errors.New("invalid FlashSystem response")
 	}
+	return data, resp.StatusCode, nil
 }
 
 // GetSystemInfo retrieves system-level settings including volume protection configuration
@@ -378,7 +216,7 @@ func (c *FlashSystemAPIClient) ListFlashCopyMappings() ([]FlashCopyMapping, erro
 		return nil, fmt.Errorf("lsfcmap request failed: %w", err)
 	}
 	if status != http.StatusOK {
-		return nil, fmt.Errorf("lsfcmap failed with status %d: %s", status, string(respBytes))
+		return nil, fmt.Errorf("lsfcmap failed with status %d", status)
 	}
 	var mappings []FlashCopyMapping
 	if err := json.Unmarshal(respBytes, &mappings); err != nil {
@@ -419,7 +257,7 @@ func (c *FlashSystemAPIClient) CreateFlashCopyMapping(sourceName, targetName, ma
 		return "", status, fmt.Errorf("failed to create FlashCopy mapping: %w", err)
 	}
 	if status != http.StatusOK {
-		return "", status, fmt.Errorf("mkfcmap failed with status %d: %s", status, string(respBytes))
+		return "", status, fmt.Errorf("mkfcmap failed with status %d", status)
 	}
 	var result struct {
 		ID string `json:"id"`
@@ -428,7 +266,7 @@ func (c *FlashSystemAPIClient) CreateFlashCopyMapping(sourceName, targetName, ma
 		return "", status, fmt.Errorf("failed to parse mkfcmap response for mapping id: %w", err)
 	}
 	if result.ID == "" {
-		return "", status, fmt.Errorf("mkfcmap response did not contain mapping id: %s", string(respBytes))
+		return "", status, fmt.Errorf("mkfcmap response did not contain mapping id")
 	}
 	c.log.Info("FlashCopy mapping created", "mapping", mappingName, "id", result.ID)
 	return result.ID, status, nil
@@ -439,12 +277,12 @@ func (c *FlashSystemAPIClient) PrestartFlashCopyMapping(mappingID string) error 
 	path := "/prestartfcmap/" + mappingID
 	payload := map[string]bool{"restore": true}
 	c.log.V(2).Info("preparing FlashCopy mapping", "mapping_id", mappingID)
-	respBytes, status, err := c.makeRequest("POST", path, payload)
+	_, status, err := c.makeRequest("POST", path, payload)
 	if err != nil {
 		return fmt.Errorf("failed to prepare FlashCopy mapping: %w", err)
 	}
 	if status != http.StatusOK {
-		return fmt.Errorf("prestartfcmap failed with status %d: %s", status, string(respBytes))
+		return fmt.Errorf("prestartfcmap failed with status %d", status)
 	}
 	c.log.V(2).Info("FlashCopy mapping prepared", "mapping_id", mappingID)
 	return nil
@@ -454,12 +292,12 @@ func (c *FlashSystemAPIClient) PrestartFlashCopyMapping(mappingID string) error 
 func (c *FlashSystemAPIClient) StartFlashCopyMapping(mappingID string) error {
 	path := "/startfcmap/" + mappingID
 	c.log.V(2).Info("starting FlashCopy mapping", "mapping_id", mappingID)
-	respBytes, status, err := c.makeRequest("POST", path, nil)
+	_, status, err := c.makeRequest("POST", path, nil)
 	if err != nil {
 		return fmt.Errorf("failed to start FlashCopy mapping: %w", err)
 	}
 	if status != http.StatusOK {
-		return fmt.Errorf("startfcmap failed with status %d: %s", status, string(respBytes))
+		return fmt.Errorf("startfcmap failed with status %d", status)
 	}
 	c.log.Info("FlashCopy mapping started", "mapping_id", mappingID)
 	return nil
@@ -487,13 +325,8 @@ func (c *FlashSystemClonner) GetStorageArrayInfo() populator.StorageArrayInfo {
 // NewFlashSystemClonner creates a new FlashSystemClonner.
 // It checks that vdisk protection is disabled on the FlashSystem; if protection is enabled,
 // it returns an error because it must be off for Virtual Machines (see README, section IBM FlashSystem).
-func NewFlashSystemClonner(managementIP, username, password string, sslSkipVerify bool, tokenCache TokenCache) (FlashSystemClonner, error) {
+func NewFlashSystemClonner(client *FlashSystemAPIClient) (FlashSystemClonner, error) {
 	log := logger.New("flashsystem")
-	client, err := NewFlashSystemAPIClient(managementIP, username, password, sslSkipVerify, tokenCache)
-	if err != nil {
-		return FlashSystemClonner{}, fmt.Errorf("failed to create FlashSystem API client: %w", err)
-	}
-
 	sysInfo, err := client.GetSystemInfo()
 	if err != nil {
 		return FlashSystemClonner{}, fmt.Errorf("failed to query FlashSystem system info (required to check vdisk protection): %w", err)
@@ -678,19 +511,13 @@ func (c *FlashSystemClonner) createNewHost(hostName string, identifiers []string
 		createPayload["type"] = "generic"
 	}
 
-	// Log the exact payload for debugging
-	if payloadJSON, err := json.MarshalIndent(createPayload, "", "  "); err == nil {
-		c.log.V(2).Info("FlashSystem mkhost API request payload", "payload", string(payloadJSON))
-	}
-
-	// Make the mkhost API call
-	respBytes, respStatus, err := c.api.makeRequest("POST", "/mkhost", createPayload)
+	_, respStatus, err := c.api.makeRequest("POST", "/mkhost", createPayload)
 	if err != nil {
 		return "", fmt.Errorf("failed to create host: %w", err)
 	}
 
 	if respStatus != http.StatusOK && respStatus != http.StatusCreated {
-		return "", fmt.Errorf("failed to create host: status %d, body: %s", respStatus, string(respBytes))
+		return "", fmt.Errorf("failed to create host: status %d", respStatus)
 	}
 
 	c.log.Info("host created successfully", "host", hostName)
@@ -717,7 +544,7 @@ func (c *FlashSystemClonner) Map(initiatorGroup string, targetLUN populator.LUN,
 	}
 
 	endpoint := fmt.Sprintf("/mkvdiskhostmap/%s", vdiskID)
-	mapBody, mapStatus, mapErr := c.api.makeRequest("POST", endpoint, mapPayload)
+	_, mapStatus, mapErr := c.api.makeRequest("POST", endpoint, mapPayload)
 
 	// Handle the specific case where mapping already exists to same host
 	if mapErr != nil && mapStatus == http.StatusConflict && strings.Contains(mapErr.Error(), flashSystemAlreadyMappedToHost) {
@@ -734,7 +561,7 @@ func (c *FlashSystemClonner) Map(initiatorGroup string, targetLUN populator.LUN,
 	} else if mapErr != nil {
 		return populator.LUN{}, fmt.Errorf("failed to create host mapping: %w", mapErr)
 	} else if mapStatus != http.StatusOK && mapStatus != http.StatusCreated {
-		return populator.LUN{}, fmt.Errorf("failed to map VDisk '%s' to Host '%s', status: %d, body: %s", vdiskID, hostID, mapStatus, string(mapBody))
+		return populator.LUN{}, fmt.Errorf("failed to map VDisk '%s' to Host '%s', status: %d", vdiskID, hostID, mapStatus)
 	}
 
 	c.log.Info("volume mapped successfully", "vdisk_id", vdiskID, "host_id", hostID)
@@ -757,7 +584,7 @@ func (c *FlashSystemClonner) mapMultiHostVolumeWithSleep(endpoint, hostID, vdisk
 			return fmt.Errorf("failed to query host volume mappings: %w", err)
 		}
 		if status != http.StatusOK {
-			return fmt.Errorf("failed to query host volume mappings: status %d, body: %s", status, body)
+			return fmt.Errorf("failed to query host volume mappings: status %d", status)
 		}
 		var mappings []struct {
 			SCSIID string `json:"SCSI_id"`
@@ -773,7 +600,7 @@ func (c *FlashSystemClonner) mapMultiHostVolumeWithSleep(endpoint, hostID, vdisk
 			}
 		}
 		payload := map[string]interface{}{"host": hostID, "scsi": nextSCSIID, "force": true}
-		body, status, err = c.api.makeRequest("POST", endpoint, payload)
+		_, status, err = c.api.makeRequest("POST", endpoint, payload)
 		if err != nil {
 			if status == http.StatusConflict && strings.Contains(err.Error(), flashSystemAlreadyMappedToHost) {
 				return nil
@@ -797,7 +624,7 @@ func (c *FlashSystemClonner) mapMultiHostVolumeWithSleep(endpoint, hostID, vdisk
 			return fmt.Errorf("failed to create host mapping with SCSI ID %d: %w", nextSCSIID, err)
 		}
 		if status != http.StatusOK && status != http.StatusCreated {
-			return fmt.Errorf("failed to map VDisk '%s' to Host '%s' with SCSI ID %d, status: %d, body: %s", vdiskID, hostID, nextSCSIID, status, body)
+			return fmt.Errorf("failed to map VDisk '%s' to Host '%s' with SCSI ID %d, status: %d", vdiskID, hostID, nextSCSIID, status)
 		}
 		c.log.Info("volume mapped successfully with SCSI ID for multi-host access", "vdisk_id", vdiskID, "host_id", hostID, "scsi_id", nextSCSIID)
 		return nil
@@ -852,7 +679,7 @@ func (c *FlashSystemClonner) UnMap(initiatorGroup string, targetLUN populator.LU
 	}
 
 	endpoint := fmt.Sprintf("/rmvdiskhostmap/%s", vdiskID)
-	unmapBody, unmapStatus, unmapErr := c.api.makeRequest("POST", endpoint, payload)
+	_, unmapStatus, unmapErr := c.api.makeRequest("POST", endpoint, payload)
 	if unmapErr != nil {
 		return fmt.Errorf("failed to unmap VDisk from host: %w", unmapErr)
 	}
@@ -864,7 +691,7 @@ func (c *FlashSystemClonner) UnMap(initiatorGroup string, targetLUN populator.LU
 			c.log.V(2).Info("mapping did not exist", "vdisk_id", vdiskID, "host_id", hostID)
 			return nil
 		}
-		return fmt.Errorf("failed to unmap VDisk '%s' from Host '%s', status: %d, body: %s", vdiskID, hostID, unmapStatus, string(unmapBody))
+		return fmt.Errorf("failed to unmap VDisk '%s' from Host '%s', status: %d", vdiskID, hostID, unmapStatus)
 	}
 
 	c.log.Info("volume unmapped successfully", "vdisk_id", vdiskID, "host_id", hostID)
@@ -911,14 +738,14 @@ func (c *FlashSystemClonner) cleanupEmptyHost(hostID string) {
 		"host": hostID,
 	}
 
-	rmBody, rmStatus, rmErr := c.api.makeRequest("POST", "/rmhost", rmPayload)
+	_, rmStatus, rmErr := c.api.makeRequest("POST", "/rmhost", rmPayload)
 	if rmErr != nil {
 		c.log.Error(rmErr, "failed to cleanup host", "host_id", hostID)
 		return
 	}
 
 	if rmStatus != http.StatusOK && rmStatus != http.StatusNoContent {
-		c.log.Error(nil, "failed to cleanup host", "host_id", hostID, "status", rmStatus, "body", string(rmBody))
+		c.log.Error(nil, "failed to cleanup host", "host_id", hostID, "status", rmStatus)
 		return
 	}
 
@@ -941,12 +768,12 @@ func (c *FlashSystemClonner) CurrentMappedGroups(targetLUN populator.LUN, contex
 	}
 
 	if hostStatus != http.StatusOK {
-		return nil, fmt.Errorf("failed to get host mappings, status: %d, body: %s", hostStatus, string(hostBodyBytes))
+		return nil, fmt.Errorf("failed to get host mappings, status: %d", hostStatus)
 	}
 
 	var hostMappings []FlashSystemVolumeHostMapping
 	if err := json.Unmarshal(hostBodyBytes, &hostMappings); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal host mappings: %w. Body: %s", err, string(hostBodyBytes))
+		return nil, fmt.Errorf("failed to unmarshal host mappings: %w", err)
 	}
 
 	for _, m := range hostMappings {
@@ -1006,12 +833,12 @@ func (c *FlashSystemClonner) ResolvePVToLUN(pv populator.PersistentVolume) (popu
 		return populator.LUN{}, fmt.Errorf("failed to get vdisk with UID %s: %w", pvUID, vdisksErr)
 	}
 	if vdisksStatus != http.StatusOK {
-		return populator.LUN{}, fmt.Errorf("failed to get vdisk with UID %s, status: %d, body: %s", pvUID, vdisksStatus, string(vdisksBytes))
+		return populator.LUN{}, fmt.Errorf("failed to get vdisk with UID %s, status: %d", pvUID, vdisksStatus)
 	}
 
 	var vdisks []FlashSystemVolume
 	if err := json.Unmarshal(vdisksBytes, &vdisks); err != nil {
-		return populator.LUN{}, fmt.Errorf("failed to unmarshal vdisks response: %w. Body: %s", err, string(vdisksBytes))
+		return populator.LUN{}, fmt.Errorf("failed to unmarshal vdisks response: %w", err)
 	}
 
 	if len(vdisks) == 0 {
@@ -1037,7 +864,7 @@ func (c *FlashSystemClonner) getVDiskByUID(uid string) (*FlashSystemVolume, erro
 		return nil, fmt.Errorf("failed to get vdisk by UID %s: %w", uid, err)
 	}
 	if status != http.StatusOK {
-		return nil, fmt.Errorf("lsvdisk failed with status %d: %s", status, string(vdisksBytes))
+		return nil, fmt.Errorf("lsvdisk failed with status %d", status)
 	}
 	var vdisks []FlashSystemVolume
 	if err := json.Unmarshal(vdisksBytes, &vdisks); err != nil {
@@ -1288,4 +1115,24 @@ func (c *FlashSystemClonner) getHostDetailsByName(hostName string) (*FlashSystem
 	}
 
 	return &hosts[0], nil
+}
+
+// NewStandalone uses a private in-memory login only for the certification tool.
+func NewStandalone(c *auth.Client, username, password string) *FlashSystemAPIClient {
+	var current auth.Session
+	var mutex sync.Mutex
+	session := func(rejected int64) (auth.Session, error) {
+		mutex.Lock()
+		defer mutex.Unlock()
+		if current.Generation > rejected {
+			return current, nil
+		}
+		token, err := c.Login(context.Background(), username, password)
+		if err != nil {
+			return auth.Session{}, err
+		}
+		current = auth.Session{Generation: current.Generation + 1, Token: token}
+		return current, nil
+	}
+	return &FlashSystemAPIClient{baseURL: c.BaseURL, httpClient: c.HTTP, session: session, log: logger.New("flashsystem")}
 }

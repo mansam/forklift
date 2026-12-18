@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"k8s.io/client-go/util/cert"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/kubev2v/forklift/cmd/vsphere-copy-offload-populator/internal/version"
 
 	forklift "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
+	auth "github.com/kubev2v/forklift/pkg/storage/flashsystem"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -76,15 +78,23 @@ var (
 	masterURL    string
 	kubeconfig   string
 
-	showVersion bool
+	showVersion           bool
+	standaloneFlashSystem bool
 )
 
 func main() {
 	pv := handleArgs()
 	klog.Info(version.Get())
 
+	// The first FlashSystem read may already need controller refresh.
+	var completionReady atomic.Bool
+	scrapedCh := make(chan struct{}, 1)
+	copyMetrics, err := setupTracingMetrics(&completionReady, scrapedCh)
+	if err != nil {
+		klog.Fatal(err)
+	}
+
 	var storageApi populator.StorageApi
-	var clientSet *kubernetes.Clientset
 	product := forklift.StorageVendorProduct(storageVendor)
 	switch product {
 	case forklift.StorageVendorProductVantara:
@@ -100,15 +110,13 @@ func main() {
 		}
 		storageApi = &sm
 	case forklift.StorageVendorProductFlashSystem:
-		var err error
-		clientSet, err = newKubeClient(masterURL, kubeconfig)
+		api, err := newFlashSystemClient()
 		if err != nil {
-			klog.Fatalf("Failed to create kubernetes client: %v", err)
+			klog.Fatal(err)
 		}
-		tokenCache := flashsystem.NewSecretTokenCache(clientSet, storageHostname)
-		sm, err := flashsystem.NewFlashSystemClonner(storageHostname, storageUsername, storagePassword, storageSkipSSLVerification == "true", tokenCache)
+		sm, err := flashsystem.NewFlashSystemClonner(api)
 		if err != nil {
-			klog.Fatalf("failed to initialize flashsystem storage mapper with %s", err)
+			klog.Fatalf("failed to initialize flashsystem storage mapper: %s", err)
 		}
 		storageApi = &sm
 	case forklift.StorageVendorProductPrimera3Par:
@@ -164,7 +172,7 @@ func main() {
 	}
 
 	// validations
-	_, err := populator.ParseVmdkPath(sourceVMDKFile)
+	_, err = populator.ParseVmdkPath(sourceVMDKFile)
 	if err != nil {
 		klog.Fatal(err)
 	}
@@ -235,14 +243,6 @@ func main() {
 	}
 	_ = volumeSizeBytes // retained for future use
 
-	// Set up metrics server with scrape detection for post-completion exit.
-	var completionReady atomic.Bool
-	scrapedCh := make(chan struct{}, 1)
-	copyMetrics, err := setupTracingMetrics(&completionReady, scrapedCh)
-	if err != nil {
-		klog.Fatal(err)
-	}
-
 	progressCh := make(chan uint64)
 	xCopyUsedCh := make(chan int)
 	quitCh := make(chan error)
@@ -261,11 +261,9 @@ func main() {
 	var hll populator.Hostlocker
 	switch cloneMethod {
 	case string(populator.CloneMethodVIB), string(populator.CloneMethodSSH), string(populator.CloneMethodAPI):
-		if clientSet == nil {
-			clientSet, err = newKubeClient(masterURL, kubeconfig)
-			if err != nil {
-				klog.Fatalf("Failed to create lease client: %v", err)
-			}
+		clientSet, err := newKubeClient(masterURL, kubeconfig)
+		if err != nil {
+			klog.Fatalf("Failed to create lease client: %v", err)
 		}
 		hll = populator.NewHostLeaseLocker(clientSet)
 	}
@@ -345,6 +343,24 @@ func main() {
 
 }
 
+func newFlashSystemClient() (client *flashsystem.FlashSystemAPIClient, err error) {
+	skip := storageSkipSSLVerification == "true"
+	if standaloneFlashSystem {
+		array, err := auth.New(storageHostname, skip)
+		if err != nil {
+			return nil, err
+		}
+		return flashsystem.NewStandalone(array, storageUsername, storagePassword), nil
+	}
+	rejected := prometheus.NewGauge(prometheus.GaugeOpts{Name: auth.RejectionMetric, Help: "Rejected FlashSystem session generation, or zero while idle."})
+	if err = prometheus.Register(rejected); err != nil {
+		return nil, err
+	}
+	return flashsystem.NewFlashSystemAPIClient(storageHostname, skip, &flashsystem.Projection{
+		Path: path.Join(auth.Directory, auth.File), Timeout: 3 * time.Minute, Report: func(generation int64) { rejected.Set(float64(generation)) },
+	})
+}
+
 func newKubeClient(masterURL string, kubeconfig string) (*kubernetes.Clientset, error) {
 	cfg, err := clientcmd.BuildConfigFromFlags(masterURL, kubeconfig)
 	if err != nil {
@@ -372,6 +388,7 @@ func handleArgs() (pv populator.PersistentVolume) {
 	flag.StringVar(&sourceVMDKFile, "source-vmdk", "", "File name to populate")
 	flag.StringVar(&storageVendor, "storage-vendor-product", os.Getenv("STORAGE_VENDOR"), "The storage vendor to work with. Current values: [flashsystem, infinibox, ontap, powerflex, powermax, powerstore, primera3par, pureFlashArray, vantara]")
 	flag.StringVar(&targetNamespace, "target-namespace", "", "Contents to populate file with")
+	flag.BoolVar(&standaloneFlashSystem, "standalone-flashsystem", false, "Use an independent login for standalone FlashSystem certification")
 	flag.StringVar(&storageHostname, "storage-hostname", os.Getenv("STORAGE_HOSTNAME"), "The storage vendor api hostname")
 	flag.StringVar(&storageUsername, "storage-username", os.Getenv("STORAGE_USERNAME"), "The storage vendor api username")
 	flag.StringVar(&storagePassword, "storage-password", os.Getenv("STORAGE_PASSWORD"), "The storage vendor api password")
@@ -429,10 +446,25 @@ func handleArgs() (pv populator.PersistentVolume) {
 		}
 	})
 
-	// Validate storage authentication: either token or username/password
-	if err := validateStorageAuthentication(storageToken, storageUsername, storagePassword); err != nil {
+	switch {
+	case forklift.StorageVendorProduct(storageVendor) == forklift.StorageVendorProductFlashSystem:
+		if standaloneFlashSystem {
+			if storageUsername == "" || storagePassword == "" || storageToken != "" {
+				klog.Error("standalone FlashSystem certification requires a login")
+				missingFlags = true
+			}
+		} else if storageUsername != "" || storagePassword != "" || storageToken != "" {
+			klog.Error("managed FlashSystem workers require only the projected session")
+			missingFlags = true
+		}
+	case standaloneFlashSystem:
+		klog.Error("standalone FlashSystem authentication requires the FlashSystem vendor")
 		missingFlags = true
-		klog.Error(err)
+	default:
+		if err := validateStorageAuthentication(storageToken, storageUsername, storagePassword); err != nil {
+			missingFlags = true
+			klog.Error(err)
+		}
 	}
 
 	if missingFlags {
@@ -459,7 +491,7 @@ func validateStorageAuthentication(token, username, password string) error {
 	return nil
 }
 
-func startMetricsServer(certFile, keyFile string, completionReady *atomic.Bool, scrapedCh chan<- struct{}) {
+func startMetricsServer(certFile, keyFile string, completionReady *atomic.Bool, scrapedCh chan<- struct{}) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 		promhttp.Handler().ServeHTTP(w, r)
@@ -472,18 +504,21 @@ func startMetricsServer(certFile, keyFile string, completionReady *atomic.Bool, 
 		}
 	})
 
+	pair, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return err
+	}
+	listener, err := tls.Listen("tcp", ":8443", &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}})
+	if err != nil {
+		return err
+	}
+	server := http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
-		cfg := tls.Config{MinVersion: tls.VersionTLS12}
-		server := http.Server{
-			Addr:      ":8443",
-			Handler:   mux,
-			TLSConfig: &cfg,
-		}
-		klog.Info("Starting metrics server")
-		if err := server.ListenAndServeTLS(certFile, keyFile); err != nil {
-			klog.Fatal("Error starting Prometheus endpoint: ", err)
+		if err := server.Serve(listener); err != nil {
+			klog.Fatal("Error serving Prometheus endpoint: ", err)
 		}
 	}()
+	return nil
 }
 
 func setupTracingMetrics(completionReady *atomic.Bool, scrapedCh chan<- struct{}) (*metrics.CopyMetrics, error) {
@@ -512,9 +547,8 @@ func setupTracingMetrics(completionReady *atomic.Bool, scrapedCh chan<- struct{}
 		return nil, fmt.Errorf("metric not registered: %w", err)
 	}
 
-	startMetricsServer(certFile, keyFile, completionReady, scrapedCh)
-
-	return m, nil
+	err = startMetricsServer(certFile, keyFile, completionReady, scrapedCh)
+	return m, err
 }
 
 // getSSHKeysFromEnvironment retrieves SSH keys from environment variables set by the provider controller
