@@ -4,6 +4,20 @@ metadata:
   name: forklift-api-role
 rules:
   - apiGroups:
+      - admissionregistration.k8s.io
+    resources:
+      - validatingwebhookconfigurations
+    resourceNames:
+      - forklift-api-offload
+    verbs:
+      - get
+  - apiGroups:
+      - forklift.konveyor.io
+    resources:
+      - networkmaps
+    verbs:
+      - get
+  - apiGroups:
       - forklift.konveyor.io
     resources:
       - plans

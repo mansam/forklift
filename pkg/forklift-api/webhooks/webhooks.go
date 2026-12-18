@@ -3,9 +3,13 @@ package webhooks
 import (
 	"net/http"
 
-	"github.com/kubev2v/forklift/pkg/lib/logging"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+
+	"github.com/kubev2v/forklift/pkg/controller/plan/offload"
+	mutation "github.com/kubev2v/forklift/pkg/forklift-api/webhooks/mutating-webhook"
+	validation "github.com/kubev2v/forklift/pkg/forklift-api/webhooks/validating-webhook"
+	"github.com/kubev2v/forklift/pkg/lib/logging"
 )
 
 var log = logging.WithName("webhooks")
@@ -33,6 +37,9 @@ func AddToManager(m manager.Manager) error {
 
 func RegisterValidatingWebhooks(mux *http.ServeMux, client client.Client) {
 	log.Info("register validation webhooks")
+	mux.HandleFunc("/offload-validate", func(w http.ResponseWriter, r *http.Request) {
+		validation.Serve(w, r, &offload.Admission{Client: client})
+	})
 	mux.HandleFunc(SecretValidatePath, func(w http.ResponseWriter, r *http.Request) {
 		ServeSecretCreate(w, r, client)
 	})
@@ -49,6 +56,9 @@ func RegisterValidatingWebhooks(mux *http.ServeMux, client client.Client) {
 
 func RegisterMutatingWebhooks(mux *http.ServeMux, client client.Client) {
 	log.Info("register mutation webhook")
+	mux.HandleFunc("/offload-mutate", func(w http.ResponseWriter, r *http.Request) {
+		mutation.Serve(w, r, &offload.Admission{Client: client})
+	})
 	mux.HandleFunc(SecretMutatorPath, func(w http.ResponseWriter, r *http.Request) {
 		ServeSecretMutator(w, r, client)
 	})

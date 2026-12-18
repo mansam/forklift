@@ -6,6 +6,7 @@ import (
 
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
 	"github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1/ref"
+	"github.com/kubev2v/forklift/pkg/controller/plan/offload"
 	"github.com/kubev2v/forklift/pkg/controller/provider/web"
 	ocp "github.com/kubev2v/forklift/pkg/lib/client/openshift"
 	liberr "github.com/kubev2v/forklift/pkg/lib/error"
@@ -65,6 +66,15 @@ type Context struct {
 	Log logging.LevelLogger
 	// Labeler.
 	Labeler Labeler
+}
+
+// ValidateOffload checks the selected Migration and the exact references in use.
+func (r *Context) ValidateOffload() error {
+	if r.Plan == nil || r.Migration == nil || r.Migration.UID == "" || r.Map.Storage != r.Plan.Map.Storage ||
+		r.Source.Provider != r.Plan.Provider.Source || r.Destination.Provider != r.Plan.Provider.Destination {
+		return liberr.New("vSphere offload requires the approved migration context")
+	}
+	return offload.Validate(r.Client, r.Plan, r.Migration)
 }
 
 // IsResumeConversion returns true when the active migration is a

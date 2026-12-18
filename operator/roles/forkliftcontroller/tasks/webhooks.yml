@@ -10,6 +10,11 @@
       state: "{{ webhook_state }}"
       definition: "{{ lookup('template', 'api/validatingwebhookconfiguration-secrets.yml.j2') }}"
 
+  - name: "Setup offload validating webhook configuration"
+    k8s:
+      state: "{{ webhook_state }}"
+      definition: "{{ lookup('template', 'api/validatingwebhookconfiguration-offload.yml.j2') }}"
+
   - name: "Setup plans validating webhook configuration"
     k8s:
       state: "{{ webhook_state }}"
@@ -34,6 +39,11 @@
     k8s:
       state: "{{ webhook_state }}"
       definition: "{{ lookup('template', 'api/mutatingwebhookconfiguration-secrets.yml.j2') }}"
+
+  - name: "Setup offload mutating webhook configuration"
+    k8s:
+      state: "{{ webhook_state }}"
+      definition: "{{ lookup('template', 'api/mutatingwebhookconfiguration-offload.yml.j2') }}"
 
   - name: "Setup plans mutating webhook configuration"
     k8s:

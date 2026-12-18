@@ -5,6 +5,14 @@ metadata:
   name: forklift-populator-controller-role
 rules:
   - apiGroups:
+      - admissionregistration.k8s.io
+    resources:
+      - validatingwebhookconfigurations
+    resourceNames:
+      - forklift-api-offload
+    verbs:
+      - get
+  - apiGroups:
       - forklift.konveyor.io
     resources:
       - '*'

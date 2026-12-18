@@ -21,6 +21,7 @@ import (
 	"github.com/kubev2v/forklift/pkg/controller/plan/adapter"
 	planbase "github.com/kubev2v/forklift/pkg/controller/plan/adapter/base"
 	plancontext "github.com/kubev2v/forklift/pkg/controller/plan/context"
+	"github.com/kubev2v/forklift/pkg/controller/plan/offload"
 	modelbase "github.com/kubev2v/forklift/pkg/controller/provider/model/base"
 	model "github.com/kubev2v/forklift/pkg/controller/provider/model/ocp"
 	"github.com/kubev2v/forklift/pkg/controller/provider/web"
@@ -178,6 +179,27 @@ const (
 	Shareable = "shareable"
 )
 
+const offloadNotAuthorized = "OffloadNotAuthorized"
+
+func (r *Reconciler) authorizeOffload(p *api.Plan, m *api.Migration) bool {
+	if !offload.RequiresApproval(p, m) {
+		return true
+	}
+	err := offload.Validate(r, p, m)
+	if err == nil {
+		return true
+	}
+	p.Status.DeleteCondition(libcnd.Ready)
+	p.Status.SetCondition(libcnd.Condition{
+		Type:     offloadNotAuthorized,
+		Status:   True,
+		Category: api.CategoryCritical,
+		Reason:   NotValid,
+		Message:  "vSphere offload blocked. " + err.Error(),
+	})
+	return false
+}
+
 // Validate the plan resource.
 func (r *Reconciler) validate(plan *api.Plan) error {
 	// Provider.
@@ -195,10 +217,6 @@ func (r *Reconciler) validate(plan *api.Plan) error {
 	plan.Provider.Source = pv.Referenced.Source
 	plan.Provider.Destination = pv.Referenced.Destination
 
-	if err = r.ensureSecretForProvider(plan); err != nil {
-		return err
-	}
-
 	if err = r.validateTargetNamespace(plan); err != nil {
 		return err
 	}
@@ -208,6 +226,13 @@ func (r *Reconciler) validate(plan *api.Plan) error {
 	}
 
 	if err = r.validateStorageMap(plan); err != nil {
+		return err
+	}
+
+	if !plan.Spec.Archived && !r.authorizeOffload(plan, nil) {
+		return nil
+	}
+	if err = r.ensureSecretForProvider(plan); err != nil {
 		return err
 	}
 

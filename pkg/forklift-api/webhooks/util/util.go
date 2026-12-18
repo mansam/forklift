@@ -110,7 +110,10 @@ func PermitUser(request *admissionv1.AdmissionRequest,
 		return liberr.Wrap(err)
 	}
 
-	if !review.Status.Allowed {
+	if review.Status.EvaluationError != "" {
+		return liberr.New("authorization evaluation failed")
+	}
+	if !review.Status.Allowed || review.Status.Denied {
 		var namedResource string
 		if name == "" {
 			namedResource = groupResource.Resource

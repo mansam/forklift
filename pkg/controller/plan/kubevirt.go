@@ -35,6 +35,7 @@ import (
 	plancontext "github.com/kubev2v/forklift/pkg/controller/plan/context"
 	"github.com/kubev2v/forklift/pkg/controller/plan/ensurer"
 	migbase "github.com/kubev2v/forklift/pkg/controller/plan/migrator/base"
+	"github.com/kubev2v/forklift/pkg/controller/plan/offload"
 	"github.com/kubev2v/forklift/pkg/controller/plan/util"
 	hvmodel "github.com/kubev2v/forklift/pkg/controller/provider/model/hyperv"
 	"github.com/kubev2v/forklift/pkg/controller/provider/web"
@@ -45,6 +46,7 @@ import (
 	libcnd "github.com/kubev2v/forklift/pkg/lib/condition"
 	liberr "github.com/kubev2v/forklift/pkg/lib/error"
 	libref "github.com/kubev2v/forklift/pkg/lib/ref"
+	libutil "github.com/kubev2v/forklift/pkg/lib/util"
 	"github.com/kubev2v/forklift/pkg/nbd/announce"
 	"github.com/kubev2v/forklift/pkg/settings"
 	v2vconfig "github.com/kubev2v/forklift/pkg/virt-v2v/config"
@@ -312,14 +314,27 @@ func (r *KubeVirt) resolveConversionResources(vm *plan.VMStatus, podType convctx
 		}
 	}
 
+	if offload.Enabled(r.Map.Storage) && vm.LUKS.Name != "" {
+		if err = r.authorizeDiskUnlock(vm, r.Plan.Spec.TargetNamespace); err != nil {
+			return
+		}
+		// Resolve and authorize the login before staging the unlock key.
+		res.secret, err = r.ensureV2vSecret(vm.Ref)
+		if err != nil {
+			return
+		}
+	}
+
 	res.volumes, res.mounts, res.devices, res.extraVolumes, res.extraMounts, err = r.podVolumeMounts(vmVolumes, vddkConfigMap, res.pvcs, vm)
 	if err != nil {
 		return
 	}
 
-	res.secret, err = r.ensureV2vSecret(vm.Ref)
-	if err != nil {
-		return
+	if res.secret == nil {
+		res.secret, err = r.ensureV2vSecret(vm.Ref)
+		if err != nil {
+			return
+		}
 	}
 
 	res.vddkImage = settings.GetStreamingImage(r.Source.Provider.Spec.Settings, r.Plan)
@@ -470,7 +485,17 @@ func (r *KubeVirt) EnsureConversion(vm *plan.VMStatus, conversionType api.Conver
 		return
 	}
 
-	resources, err := r.resolveConversionResources(vm, podType, step)
+	volumeVM := vm
+	if offload.Enabled(r.Map.Storage) && vm.LUKS.Name != "" {
+		if err = r.authorizeDiskUnlock(vm, r.Plan.Spec.TargetNamespace); err != nil {
+			return
+		}
+		// The Conversion CR stages its own LUKS Secret below. Skip the
+		// direct pod mount so we export the passphrases only once.
+		volumeVM = vm.DeepCopy()
+		volumeVM.LUKS = core.ObjectReference{}
+	}
+	resources, err := r.resolveConversionResources(volumeVM, podType, step)
 	if err != nil {
 		return
 	}
@@ -1008,7 +1033,16 @@ func (r *KubeVirt) CreateDeepInspectionConversion(
 
 	// Connection secret goes to Plan.Namespace on the management cluster
 	// (DeepInspection pods run there, not on the destination cluster).
-	connSecretData := r.buildDeepInspectionConnectionSecretData()
+	if offload.Enabled(r.Map.Storage) {
+		if err = r.authorizeDiskUnlock(vm, r.Plan.Namespace); err != nil {
+			return nil, err
+		}
+		err = offload.PermitExport(r.Client, r.Plan, r.Migration, client.ObjectKeyFromObject(r.Source.Secret), r.Plan.Namespace)
+		if err != nil {
+			return nil, err
+		}
+	}
+	connSecretData := r.buildDeepInspectionConnectionSecretData(snapshotMoref)
 	if useCopyApplianceTemplateNBD {
 		nbdURIs, nbdErr := r.deepInspectionNbdURIs(vm)
 		if nbdErr != nil {
@@ -1311,14 +1345,54 @@ func (r *KubeVirt) deleteConversionSecrets(cr *api.Conversion) error {
 	return nil
 }
 
+func (r *KubeVirt) authorizeDiskUnlock(vm *plan.VMStatus, namespace string) error {
+	if vm.NbdeClevis || vm.LUKS.Name == "" {
+		return nil
+	}
+	key := client.ObjectKey{Name: vm.LUKS.Name, Namespace: cmp.Or(vm.LUKS.Namespace, r.Plan.Namespace)}
+	if err := offload.PermitExport(r.Client, r.Plan, r.Migration, key, namespace); err != nil {
+		return err
+	}
+	if key.Namespace != r.Source.Provider.Namespace {
+		return nil
+	}
+	// Each key in a LUKS Secret is a passphrase. A login or SSH Secret
+	// must never be copied wholesale through that reference.
+	if key == client.ObjectKeyFromObject(r.Source.Secret) || strings.HasPrefix(key.Name, libutil.SSHKeysSecretPrefix+"-") ||
+		key.Name == r.Source.Provider.Status.CopyApplianceSSHPrivateSecret {
+		return liberr.New("use a dedicated disk-unlock Secret separate from Provider credentials")
+	}
+	hosts := &api.HostList{}
+	if err := offload.LiveReader(r.Client).List(context.TODO(), hosts, client.InNamespace(key.Namespace)); err != nil {
+		return liberr.Wrap(err)
+	}
+	for i := range hosts.Items {
+		if hosts.Items[i].Spec.Secret.Name == key.Name {
+			return liberr.New("use a dedicated disk-unlock Secret separate from Host credentials")
+		}
+	}
+	return nil
+}
+
 // buildDeepInspectionConnectionSecretData assembles the secret payload for the
 // deep-inspection pod's connection secret. It copies the source provider
 // credentials and injects the provider URL and fingerprint so the pod can read
 // them from /etc/secret/ without needing the Provider CR.
-func (r *KubeVirt) buildDeepInspectionConnectionSecretData() map[string][]byte {
-	data := make(map[string][]byte, len(r.Source.Secret.Data)+2)
-	for k, v := range r.Source.Secret.Data {
-		data[k] = v
+func (r *KubeVirt) buildDeepInspectionConnectionSecretData(snapshotMoref string) map[string][]byte {
+	data := make(map[string][]byte)
+	if offload.Enabled(r.Map.Storage) {
+		// With a supplied snapshot only the inspection pod connects to vSphere.
+		keys := []string{"user", "password"}
+		if strings.TrimSpace(snapshotMoref) == "" {
+			keys = append(keys, "insecureSkipVerify", "ca.crt", "cacert")
+		}
+		for _, key := range keys {
+			if value, found := r.Source.Secret.Data[key]; found {
+				data[key] = value
+			}
+		}
+	} else {
+		maps.Copy(data, r.Source.Secret.Data)
 	}
 	if r.Source.Provider.Spec.URL != "" {
 		data["url"] = []byte(r.Source.Provider.Spec.URL)
@@ -2257,10 +2331,14 @@ func (r *KubeVirt) DeleteVM(vm *plan.VMStatus) (err error) {
 	return
 }
 
-func (r *KubeVirt) DataVolumes(vm *plan.VMStatus) (dataVolumes []cdi.DataVolume, err error) {
-	labels := r.vmLabels(vm.Ref)
+func (r *KubeVirt) ensureImporterSecret(vmRef ref.Ref) (*core.Secret, error) {
+	labels := r.vmLabels(vmRef)
 	labels[kDV] = "true"
-	secret, err := r.ensureSecret(vm.Ref, r.secretDataSetterForCDI(vm.Ref), labels)
+	return r.ensureSecret(vmRef, r.secretDataSetterForCDI(vmRef), labels)
+}
+
+func (r *KubeVirt) DataVolumes(vm *plan.VMStatus) (dataVolumes []cdi.DataVolume, err error) {
+	secret, err := r.ensureImporterSecret(vm.Ref)
 	if err != nil {
 		return
 	}
@@ -2284,6 +2362,14 @@ func (r *KubeVirt) DataVolumes(vm *plan.VMStatus) (dataVolumes []cdi.DataVolume,
 }
 
 func (r *KubeVirt) PopulatorVolumes(vmRef ref.Ref) (pvcs []*core.PersistentVolumeClaim, err error) {
+	annotations := ensurer.EnsurePVCAnnotations(nil)
+	if r.Plan.IsWarm() && offload.Enabled(r.Map.Storage) {
+		importer, importErr := r.ensureImporterSecret(vmRef)
+		if importErr != nil {
+			return nil, importErr
+		}
+		annotations[planbase.AnnSecret] = importer.Name
+	}
 	labels := r.vmLabels(vmRef)
 	labels[kPopulator] = "true"
 	secret, err := r.ensureSecret(vmRef, r.copyDataFromProviderSecret, labels)
@@ -2291,7 +2377,6 @@ func (r *KubeVirt) PopulatorVolumes(vmRef ref.Ref) (pvcs []*core.PersistentVolum
 		err = liberr.Wrap(err)
 		return
 	}
-	annotations := ensurer.EnsurePVCAnnotations(nil)
 	if sa := resolveServiceAccount(r.Plan); sa != "" {
 		annotations[AnnPopulatorServiceAccount] = sa
 	}
@@ -4226,11 +4311,15 @@ func (r *KubeVirt) podVolumeMounts(vmVolumes []cnv.Volume, vddkConfigmap *core.C
 			EmptyDir: &core.EmptyDirVolumeSource{},
 		},
 	})
-	if vm.LUKS.Name != "" {
+	if vm.LUKS.Name != "" && !(offload.Enabled(r.Map.Storage) && vm.NbdeClevis) {
+		sourceNS := r.Plan.Namespace
+		if offload.Enabled(r.Map.Storage) {
+			sourceNS = cmp.Or(vm.LUKS.Namespace, sourceNS)
+		}
 		labels := r.vmLabels(vm.Ref)
 		labels[kLUKS] = "true"
 		var secret *core.Secret
-		if secret, err = r.ensureSecret(vm.Ref, r.secretLUKS(vm.LUKS.Name, r.Plan.Namespace), labels); err != nil {
+		if secret, err = r.ensureSecret(vm.Ref, r.secretLUKS(vm.LUKS.Name, sourceNS), labels); err != nil {
 			err = liberr.Wrap(err)
 			return
 		}
@@ -4255,6 +4344,11 @@ func (r *KubeVirt) podVolumeMounts(vmVolumes []cnv.Volume, vddkConfigmap *core.C
 // DiskRefsFromPodVolumeMounts calls podVolumeMounts and converts the
 // PVC-backed volumes into DiskRef entries for a Conversion CR.
 func (r *KubeVirt) DiskRefsFromPodVolumeMounts(vmVolumes []cnv.Volume, pvcs []*core.PersistentVolumeClaim, vm *plan.VMStatus, podType int) (refs []api.DiskRef, err error) {
+	if offload.Enabled(r.Map.Storage) && vm.LUKS.Name != "" {
+		// Disk references do not require access to the passphrases.
+		vm = vm.DeepCopy()
+		vm.LUKS = core.ObjectReference{}
+	}
 	volumes, mounts, devices, extraVols, _, err := r.podVolumeMounts(vmVolumes, nil, pvcs, vm)
 	if err != nil {
 		return
@@ -4360,7 +4454,15 @@ func (r *KubeVirt) copyDataFromProviderSecret(secret *core.Secret) error {
 
 func (r *KubeVirt) secretDataSetterForCDI(vmRef ref.Ref) func(*core.Secret) error {
 	return func(secret *core.Secret) error {
-		return r.Builder.Secret(vmRef, r.Source.Secret, secret)
+		if err := r.Builder.Secret(vmRef, r.Source.Secret, secret); err != nil {
+			return err
+		}
+		// CDI authenticates vSphere with the VDDK thumbprint. Only
+		// virt-v2v needs the CA bundle for its libvirt connection.
+		if offload.Enabled(r.Map.Storage) && secret.Labels[kDV] == "true" {
+			delete(secret.Data, "cacert")
+		}
+		return nil
 	}
 }
 
