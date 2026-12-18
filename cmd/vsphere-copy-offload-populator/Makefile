@@ -33,6 +33,12 @@ vet:
 test: fmt vet
 	go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
+.PHONY: vendor
+vendor:
+	go mod vendor
+	# Resolve module-relative paths from the Git root or a source archive.
+	git apply --directory="$$(git rev-parse --show-prefix 2>/dev/null)" storage-redirect.patch
+
 .PHONY: generate
 generate:
 	GOFLAGS="-mod=mod" go generate ./...

@@ -1,0 +1,2 @@
+# Unified diff context prefixes Go tabs and blank lines with a space.
+storage-redirect.patch -whitespace

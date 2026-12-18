@@ -593,9 +593,10 @@ type ForkliftControllerSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,xDescriptors={"urn:alm:descriptor:com.tectonic.ui:hidden"}
 	ControllerBlockerGracePeriodMinutes *int32 `json:"controller_blocker_grace_period_minutes,omitempty"`
-	// Namespace for host lease objects.
+	// Dedicated rescan Lease namespace. Defaults to forklift-<installation namespace>-leases.
 	// +optional
-	// +kubebuilder:default="openshift-mtv"
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,xDescriptors={"urn:alm:descriptor:com.tectonic.ui:hidden"}
 	ControllerHostLeaseNamespace string `json:"controller_host_lease_namespace,omitempty"`
 	// Host lease duration in seconds.

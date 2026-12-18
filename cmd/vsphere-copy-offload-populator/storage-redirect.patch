@@ -1,0 +1,36 @@
+diff --git a/vendor/github.com/dell/gopowerstore/api/api.go b/vendor/github.com/dell/gopowerstore/api/api.go
+index 15693278a..760b7ed20 100644
+--- a/vendor/github.com/dell/gopowerstore/api/api.go
++++ b/vendor/github.com/dell/gopowerstore/api/api.go
+@@ -178,6 +178,7 @@ func New(apiURL string, username string,
+ 	} else {
+ 		client = &http.Client{}
+ 	}
++	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+ 
+ 	// Set cookie jar to enable session management via auth_cookie
+ 	jar, err := cookiejar.New(&cookiejar.Options{PublicSuffixList: nil})
+diff --git a/vendor/github.com/dell/goscaleio/api/api.go b/vendor/github.com/dell/goscaleio/api/api.go
+index 23249c6ae..04f30b141 100644
+--- a/vendor/github.com/dell/goscaleio/api/api.go
++++ b/vendor/github.com/dell/goscaleio/api/api.go
+@@ -168,6 +168,7 @@ func New(
+ 		http: &http.Client{},
+ 		host: host,
+ 	}
++	c.http.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+ 
+ 	if opts.Timeout != 0 {
+ 		c.http.Timeout = opts.Timeout
+diff --git a/vendor/github.com/netapp/trident/storage_drivers/ontap/api/ontap_rest.go b/vendor/github.com/netapp/trident/storage_drivers/ontap/api/ontap_rest.go
+index 15275d799..98342cbcf 100644
+--- a/vendor/github.com/netapp/trident/storage_drivers/ontap/api/ontap_rest.go
++++ b/vendor/github.com/netapp/trident/storage_drivers/ontap/api/ontap_rest.go
+@@ -138,6 +138,7 @@ func NewRestClient(ctx context.Context, config ClientConfig, SVM, driverName str
+ 		Transport: result.tr,
+ 		Timeout:   time.Duration(60 * time.Second),
+ 	}
++	result.httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+ 
+ 	formats := strfmt.Default
+ 
