@@ -239,7 +239,7 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 
 	// Archiving must also stop protected copies when the Provider or map
 	// needed to construct a migration context no longer exists.
-	if plan.Spec.Archived && offload.RequiresApproval(plan, nil) {
+	if plan.Spec.Archived {
 		scope := work.Scope{Namespace: settings.ControllerNamespace(), Plan: plan.UID}
 		done, cleanupErr := scope.Cancel(ctx, &r)
 		if cleanupErr != nil || !done {
@@ -261,7 +261,7 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 	plan.Status.BeginStagingConditions()
 
 	// Validations.
-	err = r.validate(plan)
+	err = r.validate(ctx, plan)
 	if err != nil {
 		if r.isDanglingArchivedPlan(plan) {
 			r.Log.Info("Dangling Plan - Aborting reconcile of plan without source provider.")
@@ -275,7 +275,7 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 
 	// Set PopulatorDataSource with labels when needed
 	// must be after Referenced data is set (in 'validate')
-	if _, ok := plan.Annotations[AnnPopulatorLabels]; !ok && !plan.Status.HasCondition(offloadNotAuthorized) {
+	if _, ok := plan.Annotations[AnnPopulatorLabels]; !ok && !plan.Status.HasCondition(OffloadNotAuthorized) {
 		r.setPopulatorDataSourceLabels(plan)
 	}
 
@@ -300,7 +300,7 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 	//
 	// Execute.
 	// The plan is updated as needed to reflect status.
-	result.RequeueAfter, err = r.execute(plan)
+	result.RequeueAfter, err = r.execute(ctx, plan)
 	if err != nil {
 		return
 	}
@@ -399,7 +399,7 @@ func (r *Reconciler) archive(plan *api.Plan) {
 //  4. If not, find the next pending migration.
 //  5. If a new migration is being started, update the context and snapshot.
 //  6. Run the migration.
-func (r *Reconciler) execute(plan *api.Plan) (reQ time.Duration, err error) {
+func (r *Reconciler) execute(reconcileCtx context.Context, plan *api.Plan) (reQ time.Duration, err error) {
 	defer func() {
 		if err == nil {
 			err = r.updatePlanStatus(plan)
@@ -437,8 +437,9 @@ func (r *Reconciler) execute(plan *api.Plan) (reQ time.Duration, err error) {
 		return
 	}
 	if migration != nil {
-		if !r.authorizeOffload(plan, migration) {
-			return base.SlowReQ, nil
+		approved, approvalErr := r.authorizeOffload(reconcileCtx, plan, migration)
+		if approvalErr != nil || !approved {
+			return base.SlowReQ, approvalErr
 		}
 		ctx.SetMigration(migration)
 		r.matchSnapshot(ctx)
@@ -483,7 +484,7 @@ func (r *Reconciler) execute(plan *api.Plan) (reQ time.Duration, err error) {
 				continue
 			}
 			scope := work.Scope{Namespace: settings.ControllerNamespace(), Plan: plan.UID, Migration: snapshot.Migration.UID, VM: vm.ID}
-			cleaned, cleanupErr := scope.Cancel(context.TODO(), r)
+			cleaned, cleanupErr := scope.Cancel(reconcileCtx, r)
 			if cleanupErr != nil {
 				return NoReQ, cleanupErr
 			}
@@ -509,8 +510,9 @@ func (r *Reconciler) execute(plan *api.Plan) (reQ time.Duration, err error) {
 	// Select the next pending migration as the (active) migration.
 	if migration == nil && len(pending) > 0 {
 		migration = pending[0]
-		if !r.authorizeOffload(plan, migration) {
-			return base.SlowReQ, nil
+		approved, approvalErr := r.authorizeOffload(reconcileCtx, plan, migration)
+		if approvalErr != nil || !approved {
+			return base.SlowReQ, approvalErr
 		}
 		ctx.SetMigration(migration)
 		snapshot = r.newSnapshot(ctx)

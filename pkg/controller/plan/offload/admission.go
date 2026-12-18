@@ -135,7 +135,7 @@ func (a *Admission) expected(r *admission.AdmissionRequest) (obj meta.Object, va
 			return nil, "", liberr.Wrap(err)
 		}
 		obj = m
-		value, err = check.storage(m)
+		value, err = check.authorizeStorageMap(m)
 	case "plans":
 		p := &api.Plan{}
 		err = json.Unmarshal(r.Object.Raw, p)
@@ -143,7 +143,7 @@ func (a *Admission) expected(r *admission.AdmissionRequest) (obj meta.Object, va
 			return nil, "", liberr.Wrap(err)
 		}
 		obj = p
-		value, err = check.plan(p, nil)
+		value, err = check.authorizePlan(p, nil)
 	case "migrations":
 		m := &api.Migration{}
 		err = json.Unmarshal(r.Object.Raw, m)
@@ -156,7 +156,7 @@ func (a *Admission) expected(r *admission.AdmissionRequest) (obj meta.Object, va
 		if err != nil {
 			return
 		}
-		value, err = check.plan(p, m)
+		value, err = check.authorizePlan(p, m)
 	default:
 		err = liberr.New("unsupported offload resource")
 	}

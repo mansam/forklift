@@ -93,13 +93,14 @@ var _ = Describe("Protected offload transfers", func() {
 		Entry("confirmed handoff", work.Succeeded, true, true, false))
 	It("requests archive cleanup and requeues before Provider validation", func() {
 		GinkgoT().Setenv("POD_NAMESPACE", scope.Namespace)
-		p := &api.Plan{ObjectMeta: meta.ObjectMeta{Namespace: "plans", Name: "plan", UID: scope.Plan, Annotations: map[string]string{"forklift.konveyor.io/offload-approval-v1": "fixture"}}}
+		p := &api.Plan{ObjectMeta: meta.ObjectMeta{Namespace: "plans", Name: "plan", UID: scope.Plan}}
 		p.Spec.Archived = true
+		p.Spec.Map.Storage = core.ObjectReference{Name: "deleted", Namespace: "maps"}
 		scheme := runtime.NewScheme()
 		Expect(core.AddToScheme(scheme)).To(Succeed())
 		Expect(api.SchemeBuilder.AddToScheme(scheme)).To(Succeed())
 		c = fake.NewClientBuilder().WithScheme(scheme).WithObjects(p, disk, other).Build()
-		r := plancontroller.Reconciler{Reconciler: base.Reconciler{Client: c, EventRecorder: events.NewFakeRecorder(5)}, APIReader: c}
+		r := plancontroller.Reconciler{Reconciler: base.Reconciler{Client: c, EventRecorder: events.NewFakeRecorder(20)}, APIReader: c}
 		result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(p)})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result.RequeueAfter).To(Equal(plancontroller.PollReQ))

@@ -21,26 +21,32 @@ var pinnedImage = regexp.MustCompile("^[^@[:space:]]+@sha256:[0-9a-f]{64}$")
 
 // The administrator attests this combination of images after testing the release.
 // Recheck live revisions and rollout status before trusting the attestation.
-func checkDeployments(c client.Reader, ns string, d map[string]string) (err error) {
+func checkDeployments(ctx context.Context, c client.Reader, ns string, releaseData map[string]string) (err error) {
 	svc := &core.Service{}
 	service := settings.Lookup("OFFLOAD_API_SERVICE", "forklift-api")
-	err = c.Get(context.TODO(), client.ObjectKey{Namespace: ns, Name: service}, svc)
-	if err != nil || svc.DeletionTimestamp != nil || svc.Spec.Selector["service"] != service || svc.Spec.Selector["app"] == "" ||
+	err = getReference(ctx, c, client.ObjectKey{Namespace: ns, Name: service}, svc)
+	if err != nil {
+		return
+	}
+	if svc.DeletionTimestamp != nil || svc.Spec.Selector["service"] != service || svc.Spec.Selector["app"] == "" ||
 		len(svc.Spec.Ports) != 1 || svc.Spec.Ports[0].Protocol != core.ProtocolTCP || svc.Spec.Ports[0].Port != 443 ||
 		svc.Spec.Ports[0].TargetPort != intstr.FromInt32(8443) {
 		return liberr.New("offload requires the installed admission Service")
 	}
-	if !pinnedImage.MatchString(d["workerImage"]) || d["planServiceAccount"] == "" {
+	if !pinnedImage.MatchString(releaseData["workerImage"]) || releaseData["planServiceAccount"] == "" {
 		return liberr.New("offload requires a pinned worker image and Plan writer")
 	}
 	for _, component := range []string{"api", "plan", "populator"} {
 		dep := &apps.Deployment{}
-		err = c.Get(context.TODO(), client.ObjectKey{Namespace: ns, Name: d[component+"Deployment"]}, dep)
-		if err != nil || dep.DeletionTimestamp != nil || !version(dep).matches(d[component+"Revision"]) || !rolledOut(dep) {
+		err = getReference(ctx, c, client.ObjectKey{Namespace: ns, Name: releaseData[component+"Deployment"]}, dep)
+		if err != nil {
+			return
+		}
+		if dep.DeletionTimestamp != nil || !version(dep).matches(releaseData[component+"Revision"]) || !rolledOut(dep) {
 			return liberr.New("verify the approved offload Deployment and complete its rollout", "component", component)
 		}
 		pod := &dep.Spec.Template.Spec
-		if len(pod.Containers) == 0 || !pinnedImage.MatchString(d[component+"Image"]) || pod.Containers[0].Image != d[component+"Image"] {
+		if len(pod.Containers) == 0 || !pinnedImage.MatchString(releaseData[component+"Image"]) || pod.Containers[0].Image != releaseData[component+"Image"] {
 			return liberr.New("offload requires the approved digest-pinned image", "component", component)
 		}
 		env := pod.Containers[0].Env
@@ -49,18 +55,18 @@ func checkDeployments(c client.Reader, ns string, d map[string]string) (err erro
 		}
 		switch component {
 		case "api":
-			if pod.ServiceAccountName != "forklift-api" || !configured(env, "OFFLOAD_CONTROLLER_SERVICE_ACCOUNT", d["planServiceAccount"]) ||
+			if pod.ServiceAccountName != "forklift-api" || !configured(env, "OFFLOAD_CONTROLLER_SERVICE_ACCOUNT", releaseData["planServiceAccount"]) ||
 				!labels.SelectorFromSet(svc.Spec.Selector).Matches(labels.Set(dep.Spec.Template.Labels)) {
 				return liberr.New("verify the offload API Service selector and controller identities")
 			}
 		case "plan":
-			if pod.ServiceAccountName != d["planServiceAccount"] || !configured(env, "OFFLOAD_CONTROLLER_SERVICE_ACCOUNT", pod.ServiceAccountName) ||
+			if pod.ServiceAccountName != releaseData["planServiceAccount"] || !configured(env, "OFFLOAD_CONTROLLER_SERVICE_ACCOUNT", pod.ServiceAccountName) ||
 				!configured(env, settings.FeatureCopyOffload, "true") {
 				return liberr.New("verify the offload Plan controller identity and feature flag")
 			}
 		case "populator":
-			if pod.ServiceAccountName != "forklift-populator-controller" || !configured(env, settings.HostLeaseNamespace, d["leaseNamespace"]) ||
-				!configured(env, "VSPHERE_COPY_OFFLOAD_POPULATOR_IMAGE", d["workerImage"]) {
+			if pod.ServiceAccountName != "forklift-populator-controller" || !configured(env, settings.HostLeaseNamespace, releaseData["leaseNamespace"]) ||
+				!configured(env, "VSPHERE_COPY_OFFLOAD_POPULATOR_IMAGE", releaseData["workerImage"]) {
 				return liberr.New("verify the offload populator identity, worker image and Lease namespace")
 			}
 		}
@@ -91,21 +97,27 @@ func configured(env []core.EnvVar, name, value string) bool {
 	return found
 }
 
-func checkIdentity(c client.Reader, ns, target string, d map[string]string) (err error) {
+func checkIdentity(ctx context.Context, c client.Reader, ns, target string, releaseData map[string]string) (err error) {
 	worker := &core.ServiceAccount{}
-	err = c.Get(context.TODO(), client.ObjectKey{Namespace: ns, Name: "forklift-populator"}, worker)
-	if err != nil || worker.DeletionTimestamp != nil || worker.UID == "" || string(worker.UID) != d["workerUID"] ||
+	err = getReference(ctx, c, client.ObjectKey{Namespace: ns, Name: "forklift-populator"}, worker)
+	if err != nil {
+		return
+	}
+	if worker.DeletionTimestamp != nil || worker.UID == "" || string(worker.UID) != releaseData["workerUID"] ||
 		ptr.Deref(worker.AutomountServiceAccountToken, true) {
 		return liberr.New("verify the protected offload worker ServiceAccount")
 	}
-	name := d["leaseNamespace"]
+	name := releaseData["leaseNamespace"]
 	if name == ns || name == target || name == "default" || strings.HasPrefix(name, "kube-") ||
 		strings.HasPrefix(name, "openshift-") || len(k8svalidation.IsDNS1123Label(name)) != 0 {
 		return liberr.New("offload requires a dedicated rescan Lease namespace separate from the migration target")
 	}
 	pool := &core.Namespace{}
-	err = c.Get(context.TODO(), client.ObjectKey{Name: name}, pool)
-	if err != nil || pool.DeletionTimestamp != nil || pool.UID == "" || string(pool.UID) != d["leaseUID"] ||
+	err = getReference(ctx, c, client.ObjectKey{Name: name}, pool)
+	if err != nil {
+		return
+	}
+	if pool.DeletionTimestamp != nil || pool.UID == "" || string(pool.UID) != releaseData["leaseUID"] ||
 		pool.Labels["forklift.konveyor.io/rescan-for"] != ns {
 		return liberr.New("verify the protected offload rescan namespace")
 	}
@@ -113,12 +125,12 @@ func checkIdentity(c client.Reader, ns, target string, d map[string]string) (err
 }
 
 // RequireWorkerReady checks the live installation and the dispatcher's own settings.
-func RequireWorkerReady(c client.Reader, namespace, target, image, pool string) (err error) {
-	d, err := checkRelease(c, target)
+func RequireWorkerReady(ctx context.Context, c client.Reader, namespace, target, image, pool string) (err error) {
+	releaseData, err := checkRelease(ctx, c, target)
 	if err != nil {
 		return
 	}
-	if namespace != settings.ControllerNamespace() || image != d["workerImage"] || pool != d["leaseNamespace"] {
+	if namespace != settings.ControllerNamespace() || image != releaseData["workerImage"] || pool != releaseData["leaseNamespace"] {
 		return liberr.New("offload dispatcher settings do not match the approved release")
 	}
 	return

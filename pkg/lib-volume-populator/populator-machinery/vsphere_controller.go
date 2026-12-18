@@ -108,7 +108,11 @@ func (r VSphereController) Reconcile(ctx context.Context, name string) (err erro
 	if r.Paused {
 		return
 	}
-	err = offload.RequireWorkerReady(r.Sources, r.Namespace, record.Target.Namespace, r.Image, r.LeaseNamespace)
+	err = offload.RequireWorkerReady(ctx, r.Sources, r.Namespace, record.Target.Namespace, r.Image, r.LeaseNamespace)
+	if err != nil {
+		return
+	}
+	err = record.ValidateApproval(ctx, r.Sources)
 	if err != nil {
 		return
 	}
@@ -177,6 +181,10 @@ func (r VSphereController) Reconcile(ctx context.Context, name string) (err erro
 	if resolver.Vendor == api.StorageVendorProductFlashSystem {
 		if r.Sessions == nil {
 			return liberr.New("FlashSystem session manager unavailable")
+		}
+		err = record.ValidateApproval(ctx, r.Sources)
+		if err != nil {
+			return
 		}
 		name, err := r.Sessions.Ensure(ctx, cm, disk, nil, 0)
 		if err != nil {
@@ -277,6 +285,10 @@ func (r *VSphereController) refreshSession(ctx context.Context, cm *core.ConfigM
 	}
 	disk, err := r.Client.CoreV1().Secrets(r.Namespace).Get(ctx, work.SecretName(record.TargetUID), meta.GetOptions{})
 	if err == nil {
+		err = record.ValidateApproval(ctx, r.Sources)
+		if err != nil {
+			return
+		}
 		_, err = r.Sessions.Ensure(ctx, cm, disk, pod, r.Sessions.RejectedGeneration(body))
 		if !r.Sessions.IdentityChanged(err) {
 			return
@@ -368,7 +380,7 @@ func (r *VSphereController) releaseWorker(ctx context.Context, cm *core.ConfigMa
 		block && !slices.Contains(pod.Spec.Containers[0].Env, core.EnvVar{Name: settings.HostLeaseNamespace, Value: r.LeaseNamespace}) {
 		return liberr.New("protected worker does not match the configured identity, image or Lease namespace")
 	}
-	err = offload.RequireWorkerReady(r.Sources, r.Namespace, record.Target.Namespace, r.Image, r.LeaseNamespace)
+	err = offload.RequireWorkerReady(ctx, r.Sources, r.Namespace, record.Target.Namespace, r.Image, r.LeaseNamespace)
 	if err != nil {
 		return
 	}
@@ -400,6 +412,10 @@ func (r *VSphereController) releaseWorker(ctx context.Context, cm *core.ConfigMa
 		return
 	}
 	err = r.checkWork(ctx, cm, record)
+	if err != nil {
+		return
+	}
+	err = record.ValidateApproval(ctx, r.Sources)
 	if err != nil {
 		return
 	}

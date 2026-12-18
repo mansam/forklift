@@ -50,6 +50,7 @@ import (
 
 // Types
 const (
+	OffloadNotAuthorized            = "OffloadNotAuthorized"
 	WarmMigrationNotReady           = "WarmMigrationNotReady"
 	MigrationTypeNotValid           = "MigrationTypeNotValid"
 	NamespaceNotValid               = "NamespaceNotValid"
@@ -179,29 +180,30 @@ const (
 	Shareable = "shareable"
 )
 
-const offloadNotAuthorized = "OffloadNotAuthorized"
-
-func (r *Reconciler) authorizeOffload(p *api.Plan, m *api.Migration) bool {
+func (r *Reconciler) authorizeOffload(ctx context.Context, p *api.Plan, m *api.Migration) (approved bool, err error) {
 	if !offload.RequiresApproval(p, m) {
-		return true
+		return true, nil
 	}
-	err := offload.Validate(r, p, m)
+	err = offload.ValidateContext(ctx, r, p, m)
 	if err == nil {
-		return true
+		return true, nil
+	}
+	if errors.Is(err, offload.ErrUnavailable) {
+		return
 	}
 	p.Status.DeleteCondition(libcnd.Ready)
 	p.Status.SetCondition(libcnd.Condition{
-		Type:     offloadNotAuthorized,
+		Type:     OffloadNotAuthorized,
 		Status:   True,
 		Category: api.CategoryCritical,
 		Reason:   NotValid,
 		Message:  "vSphere offload blocked. " + err.Error(),
 	})
-	return false
+	return false, nil
 }
 
 // Validate the plan resource.
-func (r *Reconciler) validate(plan *api.Plan) error {
+func (r *Reconciler) validate(reconcileCtx context.Context, plan *api.Plan) error {
 	// Provider.
 	pv := validation.ProviderPair{Client: r}
 	conditions, err := pv.Validate(plan.Spec.Provider)
@@ -229,8 +231,11 @@ func (r *Reconciler) validate(plan *api.Plan) error {
 		return err
 	}
 
-	if !plan.Spec.Archived && !r.authorizeOffload(plan, nil) {
-		return nil
+	if !plan.Spec.Archived {
+		approved, approvalErr := r.authorizeOffload(reconcileCtx, plan, nil)
+		if approvalErr != nil || !approved {
+			return approvalErr
+		}
 	}
 	if err = r.ensureSecretForProvider(plan); err != nil {
 		return err

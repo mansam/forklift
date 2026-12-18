@@ -2,6 +2,7 @@ package offload
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"slices"
 	"strconv"
@@ -21,31 +22,40 @@ var evidence = regexp.MustCompile("^[0-9a-f]{64}$")
 
 // RequireReady checks the release administrator's switch and installed protection.
 func RequireReady(c client.Reader) (err error) {
-	_, err = checkRelease(c, "")
+	_, err = checkRelease(context.TODO(), c, "")
 	return
 }
 
-func checkRelease(c client.Reader, target string) (d map[string]string, err error) {
+func checkRelease(ctx context.Context, c client.Reader, target string) (releaseData map[string]string, err error) {
 	ns := settings.ControllerNamespace()
 	if ns == "" {
 		return nil, liberr.New("offload requires the controller namespace")
 	}
 	release := &core.ConfigMap{}
-	err = c.Get(context.TODO(), client.ObjectKey{Namespace: ns, Name: "forklift-offload-release"}, release)
-	d = release.Data
-	if err != nil || release.DeletionTimestamp != nil || !ptr.Deref(release.Immutable, false) ||
-		d["enabled"] != "true" || d["protocol"] != "v1" ||
-		!evidence.MatchString(d["cleanupSHA256"]) || !evidence.MatchString(d["acceptanceSHA256"]) {
+	err = getReference(ctx, c, client.ObjectKey{Namespace: ns, Name: "forklift-offload-release"}, release)
+	if errors.Is(err, ErrUnavailable) {
+		return
+	}
+	if err != nil {
 		return nil, liberr.New("vSphere offload is paused pending release verification")
 	}
-	validator, err := installation(c)
+	releaseData = release.Data
+	if release.DeletionTimestamp != nil || !ptr.Deref(release.Immutable, false) ||
+		releaseData["enabled"] != "true" || releaseData["protocol"] != "v1" ||
+		!evidence.MatchString(releaseData["cleanupSHA256"]) || !evidence.MatchString(releaseData["acceptanceSHA256"]) {
+		return nil, liberr.New("vSphere offload is paused pending release verification")
+	}
+	validator, err := installation(ctx, c)
 	if err != nil {
 		return
 	}
 	mutator := &reg.MutatingWebhookConfiguration{}
-	err = c.Get(context.TODO(), client.ObjectKey{Name: "forklift-api-offload"}, mutator)
-	if err != nil || mutator.DeletionTimestamp != nil || len(mutator.Webhooks) != 1 ||
-		!validator.matches(d["validatingRevision"]) || !version(mutator).matches(d["mutatingRevision"]) {
+	err = getReference(ctx, c, client.ObjectKey{Name: "forklift-api-offload"}, mutator)
+	if err != nil {
+		return
+	}
+	if mutator.DeletionTimestamp != nil || len(mutator.Webhooks) != 1 ||
+		!validator.matches(releaseData["validatingRevision"]) || !version(mutator).matches(releaseData["mutatingRevision"]) {
 		return nil, liberr.New("offload admission changed, verify and approve the installation again")
 	}
 	w := &mutator.Webhooks[0]
@@ -53,11 +63,11 @@ func checkRelease(c client.Reader, target string) (d map[string]string, err erro
 		!coversOffload(w.ClientConfig, w.FailurePolicy, w.Rules, "/offload-mutate") {
 		return nil, liberr.New("vSphere offload requires fail-closed mutating admission")
 	}
-	err = checkIdentity(c, ns, target, d)
+	err = checkIdentity(ctx, c, ns, target, releaseData)
 	if err != nil {
 		return
 	}
-	err = checkDeployments(c, ns, d)
+	err = checkDeployments(ctx, c, ns, releaseData)
 	return
 }
 
@@ -67,11 +77,11 @@ func (r revision) matches(value string) bool {
 
 // A replacement or change of the validating configuration invalidates prior
 // approvals, including objects written while enforcement was absent.
-func installation(c client.Reader) (id revision, err error) {
+func installation(ctx context.Context, c client.Reader) (id revision, err error) {
 	cfg := &reg.ValidatingWebhookConfiguration{}
-	err = c.Get(context.TODO(), client.ObjectKey{Name: "forklift-api-offload"}, cfg)
+	err = getReference(ctx, c, client.ObjectKey{Name: "forklift-api-offload"}, cfg)
 	if err != nil {
-		return id, liberr.Wrap(err)
+		return
 	}
 	if cfg.UID == "" || cfg.Generation == 0 || cfg.DeletionTimestamp != nil || len(cfg.Webhooks) != 1 {
 		return id, liberr.New("missing active offload validation webhook")

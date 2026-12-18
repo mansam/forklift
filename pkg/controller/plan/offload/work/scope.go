@@ -85,7 +85,7 @@ func (r *Scope) Cancel(ctx context.Context, c client.Client) (done bool, err err
 
 // Reflect applies private disk results to the Plan's transfer step. Return the
 // handled task names so the generic PVC path cannot overwrite them.
-func (r *Scope) Reflect(ctx context.Context, c client.Reader, step *plan.Step, pvcs []*core.PersistentVolumeClaim) (seen map[string]bool, err error) {
+func (r *Scope) Reflect(ctx context.Context, c client.Reader, step *plan.Step, pvcs []*core.PersistentVolumeClaim) (seenByTask map[string]bool, err error) {
 	if r.VM == "" || r.Migration == "" {
 		return nil, liberr.New("missing VM transfer identity")
 	}
@@ -93,14 +93,14 @@ func (r *Scope) Reflect(ctx context.Context, c client.Reader, step *plan.Step, p
 	if err != nil {
 		return
 	}
-	seen = make(map[string]bool, len(disks))
+	seenByTask = make(map[string]bool, len(disks))
 	for i := range disks {
 		d := &disks[i]
 		task, found := step.FindTask(d.Spec.VmdkPath)
-		if !found || seen[d.Spec.VmdkPath] {
+		if !found || seenByTask[d.Spec.VmdkPath] {
 			return nil, liberr.New("offload work does not match the migration tasks")
 		}
-		seen[task.Name] = true
+		seenByTask[task.Name] = true
 		status := Status(d.work)
 		if task.Annotations == nil {
 			task.Annotations = map[string]string{}

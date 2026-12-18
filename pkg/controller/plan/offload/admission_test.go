@@ -13,6 +13,7 @@ import (
 	authn "k8s.io/api/authentication/v1"
 	authz "k8s.io/api/authorization/v1"
 	core "k8s.io/api/core/v1"
+	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -238,6 +239,14 @@ var _ = Describe("offload authorization", func() {
 			plan.Map.Storage = storage
 			plan.Map.Network = network
 			Expect(offload.Validate(c, plan, migration)).To(Succeed())
+		})
+		It("retries an unavailable release read without disclosing the transport error", func() {
+			blocked := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return k8serr.NewServiceUnavailable("synthetic-private")
+			}})
+			err := offload.Validate(blocked, plan, migration)
+			Expect(err).To(MatchError(offload.ErrUnavailable))
+			Expect(err.Error()).NotTo(ContainSubstring("synthetic-private"))
 		})
 		It("pauses when the dedicated worker account is replaced", func() {
 			old := &core.ServiceAccount{ObjectMeta: metadata("protected", "forklift-populator"), AutomountServiceAccountToken: ptr.To(false)}

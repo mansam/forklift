@@ -9,6 +9,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	auth "k8s.io/api/authorization/v1"
 	core "k8s.io/api/core/v1"
 	storage "k8s.io/api/storage/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
@@ -20,7 +21,9 @@ import (
 	kubescheme "k8s.io/client-go/kubernetes/scheme"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	runtimefake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
 	"github.com/kubev2v/forklift/pkg/controller/plan/offload/session"
@@ -31,6 +34,7 @@ import (
 
 type workerTransport func(*http.Request) (*http.Response, error)
 
+// RoundTrip serves synthetic worker metrics and authentication responses.
 func (t workerTransport) RoundTrip(req *http.Request) (*http.Response, error) { return t(req) }
 
 var _ = Describe("vSphere work reconciliation", func() {
@@ -94,6 +98,31 @@ var _ = Describe("vSphere work reconciliation", func() {
 		}
 	})
 	install := func() {
+		metadata := func(ns, name string) meta.ObjectMeta {
+			return meta.ObjectMeta{Namespace: ns, Name: name, UID: types.UID(name), Generation: 1}
+		}
+		src := &api.Provider{ObjectMeta: metadata("admin", "vsphere"), Spec: api.ProviderSpec{Type: ptr.To(api.VSphere), Secret: core.ObjectReference{Namespace: "admin", Name: "login"}}}
+		dst := &api.Provider{ObjectMeta: metadata("admin", "ocp"), Spec: api.ProviderSpec{Type: ptr.To(api.OpenShift)}}
+		plan := &api.Plan{ObjectMeta: metadata("plans", "plan")}
+		plan.Spec.Provider.Source = core.ObjectReference{Namespace: src.Namespace, Name: src.Name}
+		plan.Spec.Provider.Destination = core.ObjectReference{Namespace: dst.Namespace, Name: dst.Name}
+		plan.Spec.TargetNamespace = "tenant"
+		plan.Spec.Map.Storage = core.ObjectReference{Namespace: "plans", Name: "map"}
+		plan.Spec.Map.Network = core.ObjectReference{Namespace: "plans", Name: "network"}
+		sm := &api.StorageMap{ObjectMeta: metadata("plans", "map")}
+		sm.Spec.Provider = plan.Spec.Provider
+		vendor := api.StorageVendorProduct(record.Spec.StorageVendorProduct)
+		plugin := &api.OffloadPlugin{VSphereXcopyPluginConfig: &api.VSphereXcopyPluginConfig{SecretRef: "array", StorageVendorProduct: vendor}}
+		if record.VolumeMode == core.PersistentVolumeFilesystem {
+			plugin = &api.OffloadPlugin{VSphereNfsCopyPluginConfig: &api.VSphereNfsCopyPluginConfig{SecretRef: "array", StorageVendorProduct: vendor}}
+		}
+		sm.Spec.Map = []api.StoragePair{{Destination: api.DestinationStorage{StorageClass: "fast"}, OffloadPlugin: plugin}}
+		network := &api.NetworkMap{ObjectMeta: metadata("plans", "network")}
+		network.Spec.Provider = plan.Spec.Provider
+		migration := &api.Migration{ObjectMeta: metadata("plans", "migration")}
+		migration.Spec.Plan = core.ObjectReference{Namespace: "plans", Name: "plan"}
+		record.Plan, record.Migration, record.StorageMap = work.Ref(plan), work.Ref(migration), work.Ref(sm)
+		record.Source, record.Destination = work.Ref(src), work.Ref(dst)
 		var err error
 		cm, err = record.Build(namespace)
 		Expect(err).NotTo(HaveOccurred())
@@ -117,11 +146,37 @@ var _ = Describe("vSphere work reconciliation", func() {
 			return false, nil, nil
 		})
 		c = machinery.VSphereController{
-			Client:    kube,
-			Sources:   runtimefake.NewClientBuilder().WithScheme(scheme).WithObjects(append(testutil.Install(namespace), source, &api.Plan{ObjectMeta: meta.ObjectMeta{Name: "plan", Namespace: "plans", UID: "plan"}}, &api.Migration{ObjectMeta: meta.ObjectMeta{Name: "migration", Namespace: "plans", UID: "migration"}})...).Build(),
+			Client: kube,
+			Sources: runtimefake.NewClientBuilder().WithScheme(scheme).WithObjects(append(testutil.Install(namespace), source, src, dst, network,
+				&core.Secret{ObjectMeta: metadata("admin", "array")}, &core.Secret{ObjectMeta: metadata("admin", "login")})...).WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if sar, ok := obj.(*auth.SubjectAccessReview); ok {
+						sar.Status.Allowed = true
+						return nil
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			}).Build(),
 			Namespace: namespace, Image: testutil.WorkerImage, LeaseNamespace: "custom-locks", LeaseDuration: "20", MaxInFlight: 1,
 		}
+		Expect(testutil.Approve(c.Sources, sm, "editor")).To(Succeed())
+		Expect(testutil.Approve(c.Sources, plan, "author")).To(Succeed())
+		Expect(testutil.Approve(c.Sources, migration, "starter")).To(Succeed())
 	}
+	changeMap := func() {
+		sm := &api.StorageMap{}
+		Expect(c.Sources.Get(ctx, types.NamespacedName{Namespace: "plans", Name: "map"}, sm)).To(Succeed())
+		sm.Generation++
+		Expect(c.Sources.Update(ctx, sm)).To(Succeed())
+	}
+	It("blocks provisioning after a registered map changes", func() {
+		install()
+		changeMap()
+		Expect(c.Reconcile(ctx, cm.Name)).To(HaveOccurred())
+		claims, err := kube.CoreV1().PersistentVolumeClaims(namespace).List(ctx, meta.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(claims.Items).To(BeEmpty())
+	})
 	It("creates the protected prime from work and waits for binding", func() {
 		install()
 		Expect(c.Reconcile(ctx, cm.Name)).To(Succeed())
@@ -754,6 +809,30 @@ vsphere_xcopy_volume_populator_copy_duration_seconds{owner_uid="target",result="
 		pods, err := kube.CoreV1().Pods(namespace).List(ctx, meta.ListOptions{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pods.Items).To(BeEmpty())
+	})
+	It("keeps the Pod gated if the StorageMap changes during worker creation", func() {
+		install()
+		bind()
+		kube.PrependReactor("create", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			changeMap()
+			return false, nil, nil
+		})
+		Expect(c.Reconcile(ctx, cm.Name)).To(HaveOccurred())
+		Expect(c.Reconcile(ctx, cm.Name)).To(HaveOccurred())
+		worker, err := kube.CoreV1().Pods(namespace).Get(ctx, "populate-target", meta.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(worker.Spec.SchedulingGates).To(HaveLen(1))
+	})
+	It("accepts administrator replacement at the approved array reference before scheduling", func() {
+		install()
+		bind()
+		replacement := &core.Secret{ObjectMeta: meta.ObjectMeta{Namespace: "admin", Name: "array", UID: "replacement"}}
+		Expect(c.Sources.Delete(ctx, replacement)).To(Succeed())
+		Expect(c.Sources.Create(ctx, replacement)).To(Succeed())
+		reconcile()
+		worker, err := kube.CoreV1().Pods(namespace).Get(ctx, "populate-target", meta.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(worker.Spec.SchedulingGates).To(BeEmpty())
 	})
 	It("leaves an admitted worker gated if its image changed", func() {
 		install()

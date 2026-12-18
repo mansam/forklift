@@ -122,7 +122,7 @@ func credentials(m *api.StorageMap) (names []string) {
 	return
 }
 
-func (r *check) storage(m *api.StorageMap) (value string, err error) {
+func (r *check) authorizeStorageMap(m *api.StorageMap) (value string, err error) {
 	if !Enabled(m) {
 		return
 	}
@@ -159,22 +159,22 @@ func (r *check) storage(m *api.StorageMap) (value string, err error) {
 			return
 		}
 	}
-	a, err := mapApproval(r.Client, m, src, dst)
+	a, err := mapApproval(context.TODO(), r.Client, m, src, dst)
 	if err != nil {
 		return
 	}
 	return a.encode()
 }
 
-func mapApproval(c client.Reader, m *api.StorageMap, src, dst *api.Provider) (a approval, err error) {
-	epoch, err := installation(c)
+func mapApproval(ctx context.Context, c client.Reader, m *api.StorageMap, src, dst *api.Provider) (a approval, err error) {
+	epoch, err := installation(ctx, c)
 	if err != nil {
 		return
 	}
 	return bind([]any{epoch, m.Namespace, m.Spec, src.Spec, dst.Spec}, src, dst)
 }
 
-func (r *check) plan(p *api.Plan, m *api.Migration) (value string, err error) {
+func (r *check) authorizePlan(p *api.Plan, m *api.Migration) (value string, err error) {
 	if p.Spec.Archived && m == nil {
 		return
 	}
@@ -214,7 +214,7 @@ func (r *check) plan(p *api.Plan, m *api.Migration) (value string, err error) {
 	if controller(r.request.UserInfo.Username) {
 		return "", liberr.New("offload requires approval by a Plan author or Migration starter")
 	}
-	a, err := planApproval(r.Client, p)
+	a, err := planApproval(context.TODO(), r.Client, p)
 	if err != nil {
 		return
 	}
@@ -233,7 +233,7 @@ func (r *check) plan(p *api.Plan, m *api.Migration) (value string, err error) {
 	return a.encode()
 }
 
-func planApproval(c client.Reader, p *api.Plan) (a approval, err error) {
+func planApproval(ctx context.Context, c client.Reader, p *api.Plan) (a approval, err error) {
 	if p.Spec.Archived || p.Spec.TargetNamespace == "" || p.Spec.TargetNamespace == settings.ControllerNamespace() {
 		return a, liberr.New("offload requires an active Plan targeting a tenant namespace")
 	}
@@ -246,7 +246,7 @@ func planApproval(c client.Reader, p *api.Plan) (a approval, err error) {
 			return a, liberr.New("offload maps must reference the Plan's Provider pair")
 		}
 	}
-	binding, err := mapApproval(c, storage, p.Provider.Source, p.Provider.Destination)
+	binding, err := mapApproval(ctx, c, storage, p.Provider.Source, p.Provider.Destination)
 	if err != nil {
 		return
 	}

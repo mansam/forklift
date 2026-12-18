@@ -62,5 +62,9 @@ func Approve(c client.Client, obj client.Object, username string) (err error) {
 	if !resp.Allowed {
 		return liberr.New(resp.Result.Message)
 	}
-	return c.Create(context.TODO(), obj)
+	err = c.Create(context.TODO(), obj)
+	if err != nil {
+		err = liberr.Wrap(err)
+	}
+	return
 }
