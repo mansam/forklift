@@ -3,6 +3,7 @@ package offload
 import (
 	"context"
 	"errors"
+	"net"
 	"slices"
 
 	admission "k8s.io/api/admission/v1beta1"
@@ -15,6 +16,7 @@ import (
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
 	"github.com/kubev2v/forklift/pkg/forklift-api/webhooks/util"
 	liberr "github.com/kubev2v/forklift/pkg/lib/error"
+	"github.com/kubev2v/forklift/pkg/settings"
 )
 
 // RequiresApproval keeps queued requests in scope after a map is replaced or
@@ -217,6 +219,25 @@ func PermitExport(c client.Client, p *api.Plan, m *api.Migration, key client.Obj
 		if err != nil {
 			return
 		}
+	}
+	return
+}
+
+// ValidateHostLogin checks the administrator enrollment required for API clones.
+func ValidateHostLogin(host *api.Host, source *api.Provider, storage *api.StorageMap, secret *core.Secret) (err error) {
+	ref := host.Spec.Provider
+	if host.Namespace == "" || host.Namespace != settings.ControllerNamespace() || source.Namespace != host.Namespace ||
+		host.UID == "" || host.DeletionTimestamp != nil || net.ParseIP(host.Spec.IpAddress) == nil ||
+		ref.Namespace != source.Namespace || ref.Name != source.Name || ref.UID != "" && ref.UID != source.UID {
+		return liberr.New("API cloning requires a Host and source Provider enrolled in the installation namespace")
+	}
+	login := host.Spec.Secret
+	if login.Namespace != host.Namespace || login.Name == "" || key(login) != client.ObjectKeyFromObject(secret) ||
+		login.Name == source.Spec.Secret.Name || slices.Contains(credentials(storage), login.Name) {
+		return liberr.New("offload requires a dedicated Host login")
+	}
+	if secret.DeletionTimestamp != nil || len(secret.Data["user"]) == 0 || len(secret.Data["password"]) == 0 {
+		return liberr.New("incomplete offload Host login")
 	}
 	return
 }

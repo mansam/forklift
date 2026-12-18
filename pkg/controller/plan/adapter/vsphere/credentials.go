@@ -3,7 +3,6 @@ package vsphere
 import (
 	"context"
 	"encoding/base64"
-	"net"
 	"net/url"
 	"reflect"
 	"strconv"
@@ -146,19 +145,17 @@ func (r *diskRegistrar) addHostLogin(record *work.Record, data map[string][]byte
 	if err != nil {
 		return liberr.Wrap(err)
 	}
-	provider := host.Spec.Provider
-	if host.UID == "" || host.UID != selected.UID || host.DeletionTimestamp != nil || host.Generation != selected.Generation ||
-		!reflect.DeepEqual(host.Spec, selected.Spec) || provider.Name != record.Source.Name || provider.Namespace != record.Source.Namespace ||
-		(provider.UID != "" && provider.UID != record.Source.UID) || (host.Spec.Ref.ID != "" && host.Spec.Ref.ID != id) ||
-		net.ParseIP(host.Spec.IpAddress) == nil || host.Spec.Secret.Namespace != host.Namespace {
+	if host.Spec.Secret.Namespace != host.Namespace || host.UID != selected.UID || host.Generation != selected.Generation ||
+		!reflect.DeepEqual(host.Spec, selected.Spec) || host.Spec.ID != "" && host.Spec.ID != id {
 		return liberr.New("offload Host enrollment changed")
 	}
 	record.Host = work.Ref(host)
 	record.HostSecret = client.ObjectKey{Namespace: host.Spec.Secret.Namespace, Name: host.Spec.Secret.Name}
-	if record.HostSecret == record.ArraySecret || record.HostSecret == record.ProviderSecret {
-		return liberr.New("offload requires a dedicated Host login")
-	}
 	secret, err := r.readCredential(record.HostSecret)
+	if err != nil {
+		return
+	}
+	err = offload.ValidateHostLogin(host, r.Source.Provider, r.Map.Storage, secret)
 	if err != nil {
 		return
 	}
@@ -168,9 +165,6 @@ func (r *diskRegistrar) addHostLogin(record *work.Record, data map[string][]byte
 	}
 	if inventory.ID != id || model.CheckHostBinding(host, r.Source.Provider, secret, inventory) != nil {
 		return liberr.New("offload Host binding does not match the approved Provider and inventory")
-	}
-	if len(secret.Data["user"]) == 0 || len(secret.Data["password"]) == 0 {
-		return liberr.New("incomplete offload Host login")
 	}
 	data["ESXI_HOST_ADDRESS"] = []byte(formatHostAddress(host.Spec.IpAddress))
 	data["ESXI_HOST_USERNAME"] = secret.Data["user"]

@@ -229,6 +229,23 @@ var _ = Describe("offload authorization", func() {
 		plan.Map.Storage, plan.Map.Network = storage, network
 		Expect(offload.Validate(c, plan, nil)).To(HaveOccurred())
 	})
+	DescribeTable("requires a dedicated complete Host login even for an ESXi Provider", func(name string, complete, valid bool) {
+		source.Spec.Settings = map[string]string{api.SDK: api.ESXI}
+		host := &api.Host{ObjectMeta: metadata("protected", "esxi")}
+		host.Spec.Secret = core.ObjectReference{Namespace: "protected", Name: name}
+		host.Spec.Provider = storage.Spec.Provider.Source
+		host.Spec.IpAddress = "192.0.2.2"
+		login := &core.Secret{ObjectMeta: metadata("protected", name), Data: map[string][]byte{"user": []byte("test")}}
+		if complete {
+			login.Data["password"] = []byte("fixture")
+		}
+		err := offload.ValidateHostLogin(host, source, storage, login)
+		if valid {
+			Expect(err).NotTo(HaveOccurred())
+		} else {
+			Expect(err).To(HaveOccurred())
+		}
+	}, Entry("no Provider fallback", "login", false, false), Entry("array login", "array", true, false), Entry("Provider login", "vcenter", true, false), Entry("dedicated Host login", "login", true, true))
 	Context("when a CSI-only migration is queued", func() {
 		BeforeEach(func() {
 			Expect(testutil.Approve(c, storage, "admin")).To(Succeed())
