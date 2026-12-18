@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -13,13 +12,9 @@ import (
 	"github.com/kubev2v/forklift/pkg/storage/flashsystem"
 )
 
-func TestFlashSystem(t *testing.T) {
-	RegisterFailHandler(Fail)
-	RunSpecs(t, "FlashSystem login")
-}
-
 type transport func(*http.Request) (*http.Response, error)
 
+// RoundTrip serves a synthetic storage response.
 func (t transport) RoundTrip(req *http.Request) (*http.Response, error) { return t(req) }
 
 var _ = Describe("FlashSystem login", func() {

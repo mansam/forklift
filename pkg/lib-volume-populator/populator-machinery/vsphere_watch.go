@@ -101,7 +101,7 @@ func (r *VSphereController) Run(ctx context.Context) (err error) {
 		go wait.UntilWithContext(ctx, func(ctx context.Context) {
 			err := r.Sessions.Sweep(ctx)
 			if err != nil {
-				klog.ErrorS(err, "Failed to reclaim unused offload sessions")
+				klog.ErrorS(err, "Failed to reclaim unused offload sessions.")
 			}
 		}, time.Minute)
 	}
@@ -114,7 +114,7 @@ func (r *VSphereController) Run(ctx context.Context) (err error) {
 		}
 		err = r.Reconcile(ctx, name)
 		if err != nil {
-			klog.ErrorS(err, "Failed to reconcile protected offload work", "work", name)
+			klog.ErrorS(err, "Failed to reconcile protected offload work.", "work", name)
 			queue.AddRateLimited(name)
 		} else {
 			queue.Forget(name)

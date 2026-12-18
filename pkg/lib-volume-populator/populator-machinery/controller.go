@@ -195,7 +195,7 @@ func RunController(masterURL, kubeconfig, imageName, httpEndpoint, metricsPath, 
 	if gk.Kind == api.VSphereXcopyVolumePopulatorKind {
 		err = runVSphere(wait.ContextForChannel(stopCh), cfg, kubeClient, imageName, httpEndpoint, metricsPath, resources, maxInFlight)
 		if err != nil {
-			klog.ErrorS(err, "Stopped vSphere offload reconciliation")
+			klog.ErrorS(err, "Stopped vSphere offload reconciliation.")
 		}
 		return
 	}

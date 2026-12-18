@@ -7,6 +7,9 @@ import (
 	"testing"
 	"time"
 
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
 	"github.com/kubev2v/forklift/cmd/vsphere-copy-offload-populator/internal/populator"
 	"github.com/stretchr/testify/assert"
 )
@@ -79,14 +82,13 @@ func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
 
-func TestAuthenticationErrorHidesResponse(t *testing.T) {
+var _ = It("keeps credentials out of Primera authentication errors", func() {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "synthetic-token", http.StatusUnauthorized)
 	}))
 	defer srv.Close()
 	c := NewPrimera3ParClientWsImpl(srv.URL, "fixture", "fixture", true)
 	_, err := c.GetSessionKey()
-	if assert.Error(t, err) {
-		assert.NotContains(t, err.Error(), "synthetic-token")
-	}
-}
+	Expect(err).To(HaveOccurred())
+	Expect(err.Error()).NotTo(ContainSubstring("synthetic-token"))
+})

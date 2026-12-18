@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"strings"
-	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -17,11 +16,6 @@ import (
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
 	machinery "github.com/kubev2v/forklift/pkg/lib-volume-populator/populator-machinery"
 )
-
-func TestVSphereVolume(t *testing.T) {
-	RegisterFailHandler(Fail)
-	RunSpecs(t, "vSphere destination volume")
-}
 
 var _ = Describe("vSphere destination volume", func() {
 	var (

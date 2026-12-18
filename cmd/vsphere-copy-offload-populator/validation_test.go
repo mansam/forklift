@@ -6,6 +6,9 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 )
 
 func TestValidateStorageAuthentication(t *testing.T) {
@@ -121,16 +124,16 @@ func TestHelpHidesCredentials(t *testing.T) {
 		handleArgs()
 		return
 	}
+}
+
+var _ = It("hides credentials in worker help", func() {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestHelpHidesCredentials$")
 	cmd.Env = append(os.Environ(), "OFFLOAD_TEST_HELP=true", "STORAGE_PASSWORD=synthetic-password", "GOVMOMI_PASSWORD=synthetic-password", "ESXI_HOST_PASSWORD=synthetic-password", "STORAGE_TOKEN=synthetic-token")
 	out, err := cmd.CombinedOutput()
-	if err != nil || !strings.Contains(string(out), "-storage-password") {
-		t.Fatal("expected worker help")
-	}
-	if strings.Contains(string(out), "synthetic-") {
-		t.Fatal("worker help exposes credential defaults")
-	}
-}
+	Expect(err).NotTo(HaveOccurred())
+	Expect(string(out)).To(ContainSubstring("-storage-password"))
+	Expect(string(out)).NotTo(ContainSubstring("synthetic-"))
+})
 
 func TestFlashSystemArgs(t *testing.T) {
 	if mode := os.Getenv("OFFLOAD_TEST_FLASH"); mode != "" {
@@ -142,17 +145,19 @@ func TestFlashSystemArgs(t *testing.T) {
 		handleArgs()
 		return
 	}
-	for _, mode := range []string{"managed", "unexpected-password", "cert"} {
-		t.Run(mode, func(t *testing.T) {
-			cmd := exec.Command(os.Args[0], "-test.run=^TestFlashSystemArgs$")
-			cmd.Env = []string{"OFFLOAD_TEST_FLASH=" + mode, "GOVMOMI_HOSTNAME=example", "GOVMOMI_USERNAME=user", "GOVMOMI_PASSWORD=fixture", "STORAGE_HOSTNAME=array"}
-			if mode != "managed" {
-				cmd.Env = append(cmd.Env, "STORAGE_USERNAME=synthetic-account", "STORAGE_PASSWORD=synthetic-password")
-			}
-			data, err := cmd.CombinedOutput()
-			if (err != nil) != (mode == "unexpected-password") || strings.Contains(string(data), "synthetic-") {
-				t.Fatal("unexpected FlashSystem authentication mode or credential output")
-			}
-		})
-	}
 }
+
+var _ = DescribeTable("FlashSystem credentials", func(mode string, valid bool) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestFlashSystemArgs$")
+	cmd.Env = []string{"OFFLOAD_TEST_FLASH=" + mode, "GOVMOMI_HOSTNAME=example", "GOVMOMI_USERNAME=user", "GOVMOMI_PASSWORD=fixture", "STORAGE_HOSTNAME=array"}
+	if mode != "managed" {
+		cmd.Env = append(cmd.Env, "STORAGE_USERNAME=synthetic-account", "STORAGE_PASSWORD=synthetic-password")
+	}
+	data, err := cmd.CombinedOutput()
+	Expect(err == nil).To(Equal(valid))
+	Expect(string(data)).NotTo(ContainSubstring("synthetic-"))
+},
+	Entry("accepts managed sessions", "managed", true),
+	Entry("rejects a password in managed mode", "unexpected-password", false),
+	Entry("accepts a certification login", "cert", true),
+)

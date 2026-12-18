@@ -14,7 +14,7 @@ var prepare = &cobra.Command{
 	Use:   "prepare",
 	Short: "Creates the certification namespace, worker identity and credentials",
 	Run: func(cmd *cobra.Command, args []string) {
-		klog.Infof("Creating certification environment...")
+		klog.Info("Creating certification environment.")
 
 		// Use values from appConfig
 		config, err := clientcmd.BuildConfigFromFlags("", appConfig.Kubeconfig)

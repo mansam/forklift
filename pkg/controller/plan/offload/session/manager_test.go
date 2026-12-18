@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"strings"
 	"sync/atomic"
-	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -22,10 +21,9 @@ import (
 	"github.com/kubev2v/forklift/pkg/controller/plan/offload/work"
 )
 
-func TestSessions(t *testing.T) { RegisterFailHandler(Fail); RunSpecs(t, "FlashSystem sessions") }
-
 type transport func(*http.Request) (*http.Response, error)
 
+// RoundTrip serves a synthetic storage response.
 func (t transport) RoundTrip(req *http.Request) (*http.Response, error) { return t(req) }
 
 const protected = "custom-install"

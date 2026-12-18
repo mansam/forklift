@@ -1,12 +1,12 @@
 package flashsystem
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
-	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -14,11 +14,6 @@ import (
 
 	auth "github.com/kubev2v/forklift/pkg/storage/flashsystem"
 )
-
-func TestSessions(t *testing.T) {
-	RegisterFailHandler(Fail)
-	RunSpecs(t, "FlashSystem worker sessions")
-}
 
 var _ = Describe("projected session", func() {
 	var (
@@ -123,7 +118,7 @@ var _ = Describe("standalone certification", func() {
 			}
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 		})
-		_, err = NewFlashSystemClonner(NewStandalone(client, "fixture-user", "fixture-secret"))
+		_, err = NewFlashSystemClonner(NewStandalone(context.TODO(), client, "fixture-user", "fixture-secret"))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(calls).To(Equal(2))
 	})

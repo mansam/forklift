@@ -6,6 +6,9 @@ import (
 	"strings"
 	"testing"
 
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -105,7 +108,7 @@ func makeStorageClass(name string) *storagev1.StorageClass {
 
 // buildController wires up a controller with fake listers and a fake kubeClient.
 // existingPods are pre-populated in the pod indexer (simulates in-flight pods).
-func buildController(t *testing.T, maxInFlight int, existingPods []*corev1.Pod,
+func buildController(t interface{ Helper() }, maxInFlight int, existingPods []*corev1.Pod,
 	pvcs []*corev1.PersistentVolumeClaim, crs []*unstructured.Unstructured) (*controller, *fake.Clientset, *record.FakeRecorder) {
 	t.Helper()
 
@@ -454,17 +457,13 @@ func TestPopulatorToResource_CoversAllKinds(t *testing.T) {
 	}
 }
 
-func TestVSpherePublicResourcesCannotDispatch(t *testing.T) {
+var _ = It("ignores public vSphere populators in the generic controller", func() {
 	pvc := makePVC("disk", "test-ns", "disk", "test-sc")
 	cr := makeCR("disk", "test-ns", "source", "")
-	c, kube, _ := buildController(t, 10, nil, []*corev1.PersistentVolumeClaim{pvc}, []*unstructured.Unstructured{cr})
+	c, kube, _ := buildController(GinkgoT(), 10, nil, []*corev1.PersistentVolumeClaim{pvc}, []*unstructured.Unstructured{cr})
 	c.gk.Kind = api.VSphereXcopyVolumePopulatorKind
 	pvc.Spec.DataSourceRef.Kind = api.VSphereXcopyVolumePopulatorKind
 	cr.SetKind(api.VSphereXcopyVolumePopulatorKind)
-	if err := c.syncPvc(context.Background(), "pvc/test-ns/disk", "test-ns", "disk"); err != nil {
-		t.Fatal(err)
-	}
-	if len(kube.Actions()) != 0 {
-		t.Fatal("generic reconciler must never dispatch a vSphere populator")
-	}
-}
+	Expect(c.syncPvc(context.Background(), "pvc/test-ns/disk", "test-ns", "disk")).To(Succeed())
+	Expect(kube.Actions()).To(BeEmpty())
+})

@@ -34,6 +34,7 @@ import (
 	"github.com/kubev2v/forklift/cmd/vsphere-copy-offload-populator/internal/version"
 
 	forklift "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
+	liberr "github.com/kubev2v/forklift/pkg/lib/error"
 	auth "github.com/kubev2v/forklift/pkg/storage/flashsystem"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -87,6 +88,9 @@ func main() {
 	pv := handleArgs()
 	klog.Info(version.Get())
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	// The first FlashSystem read may already need controller refresh.
 	var completionReady atomic.Bool
 	scrapedCh := make(chan struct{}, 1)
@@ -111,13 +115,13 @@ func main() {
 		}
 		storageApi = &sm
 	case forklift.StorageVendorProductFlashSystem:
-		api, err := newFlashSystemClient()
+		api, err := newFlashSystemClient(ctx)
 		if err != nil {
 			klog.Fatal(err)
 		}
 		sm, err := flashsystem.NewFlashSystemClonner(api)
 		if err != nil {
-			klog.Fatalf("failed to initialize flashsystem storage mapper: %s", err)
+			klog.Fatal("Failed to initialize FlashSystem storage mapper.")
 		}
 		storageApi = &sm
 	case forklift.StorageVendorProductPrimera3Par:
@@ -268,13 +272,10 @@ func main() {
 	case string(populator.CloneMethodVIB), string(populator.CloneMethodSSH), string(populator.CloneMethodAPI):
 		clientSet, err := newKubeClient(masterURL, kubeconfig)
 		if err != nil {
-			klog.Fatalf("Failed to create lease client: %v", err)
+			klog.Fatal("Failed to create lease client.")
 		}
 		hll = populator.NewHostLeaseLocker(clientSet)
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
@@ -348,18 +349,18 @@ func main() {
 
 }
 
-func newFlashSystemClient() (client *flashsystem.FlashSystemAPIClient, err error) {
+func newFlashSystemClient(ctx context.Context) (client *flashsystem.FlashSystemAPIClient, err error) {
 	skip := storageSkipSSLVerification == "true"
 	if standaloneFlashSystem {
 		array, err := auth.New(storageHostname, skip)
 		if err != nil {
 			return nil, err
 		}
-		return flashsystem.NewStandalone(array, storageUsername, storagePassword), nil
+		return flashsystem.NewStandalone(ctx, array, storageUsername, storagePassword), nil
 	}
 	rejected := prometheus.NewGauge(prometheus.GaugeOpts{Name: auth.RejectionMetric, Help: "Rejected FlashSystem session generation, or zero while idle."})
 	if err = prometheus.Register(rejected); err != nil {
-		return nil, err
+		return nil, liberr.Wrap(err)
 	}
 	return flashsystem.NewFlashSystemAPIClient(storageHostname, skip, &flashsystem.Projection{
 		Path: path.Join(auth.Directory, auth.File), Timeout: 3 * time.Minute, Report: func(generation int64) { rejected.Set(float64(generation)) },
@@ -456,15 +457,15 @@ func handleArgs() (pv populator.PersistentVolume) {
 	case forklift.StorageVendorProduct(storageVendor) == forklift.StorageVendorProductFlashSystem:
 		if standaloneFlashSystem {
 			if storageUsername == "" || storagePassword == "" || storageToken != "" {
-				klog.Error("standalone FlashSystem certification requires a login")
+				klog.Error("Standalone FlashSystem certification requires a login.")
 				missingFlags = true
 			}
 		} else if storageUsername != "" || storagePassword != "" || storageToken != "" {
-			klog.Error("managed FlashSystem workers require only the projected session")
+			klog.Error("Managed FlashSystem workers require only the projected session.")
 			missingFlags = true
 		}
 	case standaloneFlashSystem:
-		klog.Error("standalone FlashSystem authentication requires the FlashSystem vendor")
+		klog.Error("Standalone FlashSystem authentication requires the FlashSystem vendor.")
 		missingFlags = true
 	default:
 		if err := validateStorageAuthentication(storageToken, storageUsername, storagePassword); err != nil {
@@ -512,16 +513,16 @@ func startMetricsServer(certFile, keyFile string, completionReady *atomic.Bool, 
 
 	pair, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
-		return err
+		return liberr.Wrap(err)
 	}
 	listener, err := tls.Listen("tcp", ":8443", &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}})
 	if err != nil {
-		return err
+		return liberr.Wrap(err)
 	}
 	server := http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		if err := server.Serve(listener); err != nil {
-			klog.Fatal("Error serving Prometheus endpoint: ", err)
+			klog.Fatal("Failed to serve Prometheus endpoint.")
 		}
 	}()
 	return nil

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -17,11 +16,6 @@ import (
 	api "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
 	"github.com/kubev2v/forklift/pkg/forklift-api/webhooks"
 )
-
-func TestOffload(t *testing.T) {
-	RegisterFailHandler(Fail)
-	RunSpecs(t, "Offload admission")
-}
 
 func review(c client.Client, path, user, resource string, obj, old client.Object) *admission.AdmissionResponse {
 	GinkgoHelper()

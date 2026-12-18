@@ -253,6 +253,7 @@ type fileArray struct {
 	destination populator.PersistentVolume
 }
 
+// NFSCopy records the requested destination.
 func (a *fileArray) NFSCopy(_ vmware.Client, _, _ string, pv populator.PersistentVolume, _ chan<- uint64) error {
 	a.destination = pv
 	return nil
@@ -261,6 +262,7 @@ func (a *fileArray) NFSCopy(_ vmware.Client, _, _ string, pv populator.Persisten
 // The synthetic API denies PV, PVC and all other non-lease operations.
 type leaseOnlyTransport struct{}
 
+// RoundTrip permits only the expected Lease requests.
 func (leaseOnlyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	code, body := http.StatusForbidden, `{"kind":"Status","status":"Failure","reason":"Forbidden","code":403}`
 	if strings.HasPrefix(req.URL.Path, "/apis/coordination.k8s.io/v1/namespaces/custom-rescans/leases") {

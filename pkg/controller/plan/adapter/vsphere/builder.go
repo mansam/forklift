@@ -179,10 +179,10 @@ type Builder struct {
 	hosts map[string]*api.Host
 	// Use the same endpoint for the consumer and its Secret, even when the
 	// Host is reserved for workers and the consumer must use the Provider.
-	transfers map[string]transferLogin
+	transfersByVM map[string]transferLogin
 	// Only the CSI resolver can mark a disk as already handled. The tenant
 	// can change labels and annotations on any public claim.
-	csiDisks map[string]map[int32]bool
+	csiDisksByVM map[string]map[int32]bool
 }
 
 type transferLogin struct {
@@ -579,7 +579,7 @@ func (r *Builder) getSourceDetails(vm *model.VM, sourceSecret *core.Secret) (lib
 		return
 	}
 
-	login, selected := r.transfers[vm.ID]
+	login, selected := r.transfersByVM[vm.ID]
 	if selected {
 		sourceSecret = login.secret
 	}
@@ -678,10 +678,10 @@ func (r *Builder) Secret(vmRef ref.Ref, in, object *core.Secret) (err error) {
 		if loginErr != nil {
 			return loginErr
 		}
-		if r.transfers == nil {
-			r.transfers = make(map[string]transferLogin)
+		if r.transfersByVM == nil {
+			r.transfersByVM = make(map[string]transferLogin)
 		}
-		r.transfers[vmRef.ID] = login
+		r.transfersByVM[vmRef.ID] = login
 		in = login.secret
 		object.Data = map[string][]byte{"accessKeyId": in.Data["user"], "secretKey": in.Data["password"]}
 	} else if hostDef, found := r.hosts[hostID]; found {
@@ -737,7 +737,7 @@ func resolveTransferLogin(ctx *plancontext.Context, host *api.Host) (login trans
 
 // transferHost returns the Host selected for the consumer, if any.
 func (r *Builder) transferHost(vmID, hostID string) *api.Host {
-	if login, found := r.transfers[vmID]; found {
+	if login, found := r.transfersByVM[vmID]; found {
 		return login.host
 	}
 	return r.hosts[hostID]
@@ -947,7 +947,7 @@ func (r *Builder) DataVolumes(vmRef ref.Ref, secret *core.Secret, _ *core.Config
 		dv.Annotations[planbase.AnnDiskIndex] = fmt.Sprintf("%d", diskIndex)
 
 		plugin := mapped.OffloadPlugin
-		if warmOffload && dvSource.VDDK != nil && plugin != nil && (plugin.VSphereXcopyPluginConfig != nil || plugin.VSphereNfsCopyPluginConfig != nil) && !r.csiDisks[vmRef.ID][disk.Key] {
+		if warmOffload && dvSource.VDDK != nil && plugin != nil && (plugin.VSphereXcopyPluginConfig != nil || plugin.VSphereNfsCopyPluginConfig != nil) && !r.csiDisksByVM[vmRef.ID][disk.Key] {
 			dv.Name, err = r.getWarmClaim(vmRef.ID, disk.Key, dvSource.VDDK)
 			if err != nil {
 				return
@@ -1835,7 +1835,7 @@ func (r *Builder) PopulatorVolumes(vmRef ref.Ref, annotations map[string]string,
 			}
 
 			diskSource := baseVolume(disk.File, r.Plan.IsWarm())
-			if r.csiDisks[vmRef.ID][disk.Key] {
+			if r.csiDisksByVM[vmRef.ID][disk.Key] {
 				r.Log.Info("Skipping disk in PopulatorVolumes (already handled by CSI import)", "disk", disk.File, "key", disk.Key)
 				continue
 			}
@@ -2017,14 +2017,14 @@ func (r *Builder) lookupDatastoreNAA(ds *model.Datastore, cache map[string]strin
 	}
 	vsphereClient := &Client{Context: r.Context}
 	if err := vsphereClient.connect(); err != nil {
-		r.Log.Info("Unable to connect for datastore lookup, continuing without storage affinity")
+		r.Log.Info("Unable to connect for datastore lookup, continuing without storage affinity.")
 		cache[ds.ID] = ""
 		return ""
 	}
 	defer vsphereClient.Close()
 	naa, err := vsphereClient.getNAAFromDatastore(context.TODO(), ref.Ref{ID: ds.ID, Name: ds.Name})
 	if err != nil {
-		r.Log.Info("No datastore NAA available, continuing without storage affinity", "datastore", ds.Name)
+		r.Log.Info("No datastore NAA available, continuing without storage affinity.", "datastore", ds.Name)
 	}
 	cache[ds.ID] = naa
 	return naa
@@ -2108,7 +2108,7 @@ func (r *Builder) buildCsiImportPVC(
 		r.Log.Info("CSI import: vendor cannot handle this disk, deferring to other migration paths", "disk", disk.File)
 		return nil, nil //nolint:nilnil
 	}
-	r.Log.V(2).Info("CSI import: vendor resolution succeeded")
+	r.Log.V(2).Info("Resolved the CSI import vendor.")
 
 	// Merge annotations: forklift tracking first, then vendor (vendor wins on collision)
 	// AnnDiskSource must match the task name (vSphere disk file) for GetPopulatorTaskName
@@ -2479,10 +2479,10 @@ func (r *Builder) CsiImportPVCs(vmRef ref.Ref, pvcLabels map[string]string) (pvc
 		return
 	}
 
-	if r.csiDisks == nil {
-		r.csiDisks = make(map[string]map[int32]bool)
+	if r.csiDisksByVM == nil {
+		r.csiDisksByVM = make(map[string]map[int32]bool)
 	}
-	r.csiDisks[vmRef.ID] = make(map[int32]bool)
+	r.csiDisksByVM[vmRef.ID] = make(map[int32]bool)
 	disks := vm.SortedDisksAsVmware()
 	for diskIndex, disk := range disks {
 		mapped, found := dsMap[disk.Datastore.ID]
@@ -2499,7 +2499,7 @@ func (r *Builder) CsiImportPVCs(vmRef ref.Ref, pvcLabels map[string]string) (pvc
 			return
 		}
 		if pvc != nil {
-			r.csiDisks[vmRef.ID][disk.Key] = true
+			r.csiDisksByVM[vmRef.ID][disk.Key] = true
 			pvcs = append(pvcs, *pvc)
 		}
 	}

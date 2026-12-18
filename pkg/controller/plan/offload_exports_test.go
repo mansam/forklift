@@ -814,3 +814,20 @@ var _ = Describe("vSphere offload credential exports", func() {
 	})
 
 })
+
+var _ = Describe("protected offload cleanup", func() {
+	It("preserves the bound vSphere disk and a local CDI prime with the same suffix", func() {
+		pvc := &core.PersistentVolumeClaim{
+			ObjectMeta: meta.ObjectMeta{Name: "disk", Namespace: "target", UID: "disk", Labels: map[string]string{"migration": "test", "vmID": "vm"}, Annotations: map[string]string{planbase.AnnDiskSource: "disk"}},
+			Spec:       core.PersistentVolumeClaimSpec{DataSourceRef: &core.TypedObjectReference{Kind: api.VSphereXcopyVolumePopulatorKind}},
+			Status:     core.PersistentVolumeClaimStatus{Phase: core.ClaimBound},
+		}
+		prime := &core.PersistentVolumeClaim{ObjectMeta: meta.ObjectMeta{Name: "prime-disk", Namespace: "target", UID: "cdi"}}
+		kv := createKubeVirt(pvc, prime)
+		kv.Plan.Spec.TargetNamespace = "target"
+		vm := &planapi.VMStatus{VM: planapi.VM{Ref: ref.Ref{ID: "vm"}}}
+		Expect(kv.DeletePopulatedPVCs(vm)).To(Succeed())
+		Expect(kv.Get(context.TODO(), client.ObjectKeyFromObject(pvc), pvc)).To(Succeed())
+		Expect(kv.Get(context.TODO(), client.ObjectKeyFromObject(prime), prime)).To(Succeed())
+	})
+})

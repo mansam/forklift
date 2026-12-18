@@ -324,7 +324,7 @@ func (api *BlockStorageAPI) Connect() error {
 	api.sessionStartTime = time.Now()
 	api.isConnected = true
 
-	klog.Info("Vantara session established")
+	klog.Info("Vantara session established.")
 	return nil
 }
 

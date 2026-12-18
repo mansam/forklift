@@ -117,7 +117,7 @@ func (tc *TestCase) ensureVMs(testName string, vms []*utils.VM, downloadVmdkURL,
 			localVmdkPath = vm.LocalVmdkPath
 		}
 
-		klog.Infof("Creating VM %s", vm.Name)
+		klog.InfoS("Creating VM.", "vm", vm.Name)
 		remoteVmdkPath, err := vmware.CreateVM(
 			vm.Name,
 			tc.VSphereURL,

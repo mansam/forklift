@@ -3,7 +3,6 @@ package offload_test
 import (
 	"context"
 	"encoding/json"
-	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -27,11 +26,6 @@ import (
 	"github.com/kubev2v/forklift/pkg/controller/plan/offload"
 	"github.com/kubev2v/forklift/pkg/controller/plan/offload/testutil"
 )
-
-func TestAuthorization(t *testing.T) {
-	RegisterFailHandler(Fail)
-	RunSpecs(t, "Offload authorization")
-}
 
 func metadata(ns, name string) meta.ObjectMeta {
 	return meta.ObjectMeta{Namespace: ns, Name: name, UID: types.UID(name + "-uid"), Generation: 1}

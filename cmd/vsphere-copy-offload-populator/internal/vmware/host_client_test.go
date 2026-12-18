@@ -7,6 +7,9 @@ import (
 	"testing"
 	"time"
 
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
 	"github.com/vmware/govmomi/simulator"
 )
 
@@ -53,23 +56,19 @@ func TestHostClientTLS(t *testing.T) {
 	}
 }
 
-func TestProviderClientTLS(t *testing.T) {
+var _ = It("verifies the vSphere provider certificate", func() {
 	model := simulator.VPX()
-	if err := model.Create(); err != nil {
-		t.Fatal(err)
-	}
+	Expect(model.Create()).To(Succeed())
 	defer model.Remove()
 	model.Service.TLS = new(tls.Config)
 	server := model.Service.NewServer()
 	defer server.Close()
-	t.Setenv("GOVMOMI_INSECURE", "false")
-	t.Setenv("GOVMOMI_CA_CERT", "")
-	if _, err := NewClient(server.URL.Host, "user", "pass"); err == nil {
-		t.Fatal("accepted an untrusted provider certificate")
-	}
+	GinkgoT().Setenv("GOVMOMI_INSECURE", "false")
+	GinkgoT().Setenv("GOVMOMI_CA_CERT", "")
+	_, err := NewClient(server.URL.Host, "user", "pass")
+	Expect(err).To(HaveOccurred())
 	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
-	t.Setenv("GOVMOMI_CA_CERT", string(cert))
-	if _, err := NewClient(server.URL.Host, "user", "pass"); err != nil {
-		t.Fatal(err)
-	}
-}
+	GinkgoT().Setenv("GOVMOMI_CA_CERT", string(cert))
+	_, err = NewClient(server.URL.Host, "user", "pass")
+	Expect(err).NotTo(HaveOccurred())
+})

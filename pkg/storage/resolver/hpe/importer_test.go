@@ -5,7 +5,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 
 	"github.com/kubev2v/forklift/pkg/storage/resolver"
 )
@@ -175,9 +179,10 @@ func TestResolveVMDK(t *testing.T) {
 	}
 }
 
-func TestRejectsCredentialRedirect(t *testing.T) {
+var _ = It("rejects cross-origin HPE credential redirects", func() {
+	var redirected atomic.Bool
 	other := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		t.Error("unexpected request to a different array origin")
+		redirected.Store(true)
 		w.WriteHeader(http.StatusForbidden)
 	}))
 	defer other.Close()
@@ -185,11 +190,8 @@ func TestRejectsCredentialRedirect(t *testing.T) {
 	defer array.Close()
 
 	importer, err := NewHpeImporter(array.URL, "synthetic", "synthetic", true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	Expect(err).NotTo(HaveOccurred())
 	_, err = importer.Resolve(&resolver.DiskBacking{VVolID: "vvol:test"})
-	if err == nil {
-		t.Fatal("expected resolution to stop at a redirect")
-	}
-}
+	Expect(err).To(HaveOccurred())
+	Expect(redirected.Load()).To(BeFalse())
+})

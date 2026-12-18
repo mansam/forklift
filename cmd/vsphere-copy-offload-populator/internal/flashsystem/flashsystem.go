@@ -19,6 +19,7 @@ import (
 	"github.com/kubev2v/forklift/cmd/vsphere-copy-offload-populator/internal/logger"
 	"github.com/kubev2v/forklift/cmd/vsphere-copy-offload-populator/internal/populator"
 	"github.com/kubev2v/forklift/cmd/vsphere-copy-offload-populator/internal/vmware"
+	liberr "github.com/kubev2v/forklift/pkg/lib/error"
 	auth "github.com/kubev2v/forklift/pkg/storage/flashsystem"
 	"k8s.io/klog/v2"
 )
@@ -101,7 +102,6 @@ type FlashSystemInfo struct {
 }
 
 // FlashSystemAPIClient handles communication with the FlashSystem REST API.
-
 type FlashSystemAPIClient struct {
 	baseURL    string
 	httpClient *http.Client
@@ -740,12 +740,12 @@ func (c *FlashSystemClonner) cleanupEmptyHost(hostID string) {
 
 	_, rmStatus, rmErr := c.api.makeRequest("POST", "/rmhost", rmPayload)
 	if rmErr != nil {
-		c.log.Error(rmErr, "failed to cleanup host", "host_id", hostID)
+		c.log.Error(rmErr, "Failed to clean up host.", "host_id", hostID)
 		return
 	}
 
 	if rmStatus != http.StatusOK && rmStatus != http.StatusNoContent {
-		c.log.Error(nil, "failed to cleanup host", "host_id", hostID, "status", rmStatus)
+		c.log.Error(nil, "Failed to clean up host.", "host_id", hostID, "status", rmStatus)
 		return
 	}
 
@@ -773,7 +773,7 @@ func (c *FlashSystemClonner) CurrentMappedGroups(targetLUN populator.LUN, contex
 
 	var hostMappings []FlashSystemVolumeHostMapping
 	if err := json.Unmarshal(hostBodyBytes, &hostMappings); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal host mappings: %w", err)
+		return nil, liberr.New("invalid FlashSystem host mappings")
 	}
 
 	for _, m := range hostMappings {
@@ -838,7 +838,7 @@ func (c *FlashSystemClonner) ResolvePVToLUN(pv populator.PersistentVolume) (popu
 
 	var vdisks []FlashSystemVolume
 	if err := json.Unmarshal(vdisksBytes, &vdisks); err != nil {
-		return populator.LUN{}, fmt.Errorf("failed to unmarshal vdisks response: %w", err)
+		return populator.LUN{}, liberr.New("invalid FlashSystem vdisks response")
 	}
 
 	if len(vdisks) == 0 {
@@ -1118,7 +1118,7 @@ func (c *FlashSystemClonner) getHostDetailsByName(hostName string) (*FlashSystem
 }
 
 // NewStandalone uses a private in-memory login only for the certification tool.
-func NewStandalone(c *auth.Client, username, password string) *FlashSystemAPIClient {
+func NewStandalone(ctx context.Context, c *auth.Client, username, password string) *FlashSystemAPIClient {
 	var current auth.Session
 	var mutex sync.Mutex
 	session := func(rejected int64) (auth.Session, error) {
@@ -1127,7 +1127,7 @@ func NewStandalone(c *auth.Client, username, password string) *FlashSystemAPICli
 		if current.Generation > rejected {
 			return current, nil
 		}
-		token, err := c.Login(context.Background(), username, password)
+		token, err := c.Login(ctx, username, password)
 		if err != nil {
 			return auth.Session{}, err
 		}
