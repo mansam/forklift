@@ -3326,6 +3326,11 @@ func (r *KubeVirt) DeletePopulatedPVCs(vm *plan.VMStatus) error {
 	}
 	r.Log.Info("Found populated PVCs to delete.", "count", len(pvcs), "vm", vm.String())
 	for _, pvc := range pvcs {
+		// A local prime sharing this suffix can belong to CDI. The protected
+		// controller verifies the actual prime and preserves the final disk.
+		if pvc.Spec.DataSourceRef != nil && pvc.Spec.DataSourceRef.Kind == api.VSphereXcopyVolumePopulatorKind {
+			continue
+		}
 		if err = r.deleteCorrespondingPrimePVC(pvc, vm); err != nil {
 			return err
 		}
@@ -3369,6 +3374,10 @@ func (r *KubeVirt) deletePopulatedPVC(pvc *core.PersistentVolumeClaim, vm *plan.
 
 // Delete any populator pods that belong to a VM's migration.
 func (r *KubeVirt) DeletePopulatorPods(vm *plan.VMStatus) (err error) {
+	if offload.Enabled(r.Map.Storage) {
+		return
+	}
+
 	if Settings.RetainPopulatorPods {
 		if r.Plan.Spec.DeleteVmOnFailMigration || vm.DeleteVmOnFailMigration {
 			r.Log.Info(

@@ -23,6 +23,8 @@ import (
 	plancontext "github.com/kubev2v/forklift/pkg/controller/plan/context"
 	"github.com/kubev2v/forklift/pkg/controller/plan/migrator"
 	planmigrbase "github.com/kubev2v/forklift/pkg/controller/plan/migrator/base"
+	"github.com/kubev2v/forklift/pkg/controller/plan/offload"
+	"github.com/kubev2v/forklift/pkg/controller/plan/offload/work"
 	"github.com/kubev2v/forklift/pkg/controller/plan/scheduler"
 	util "github.com/kubev2v/forklift/pkg/controller/plan/util"
 	"github.com/kubev2v/forklift/pkg/controller/provider/web"
@@ -407,6 +409,9 @@ func (r *Migration) Archive() {
 }
 
 func (r *Migration) SetPopulatorDataSourceLabels() {
+	if offload.Enabled(r.Map.Storage) {
+		return
+	}
 	defer func() {
 		if r.provider != nil {
 			r.provider.Close()
@@ -2772,10 +2777,21 @@ func (r *Migration) updatePopulatorCopyProgress(vm *plan.VMStatus, step *plan.St
 	}
 
 	taskSeen := make(map[string]bool)
+	protected := offload.Enabled(r.Map.Storage)
+	if protected {
+		scope := work.Scope{Namespace: settings.ControllerNamespace(), Plan: r.Plan.UID, Migration: r.Migration.UID, VM: vm.ID}
+		taskSeen, err = scope.Reflect(context.TODO(), r.Client, step, pvcs)
+		if err != nil {
+			return
+		}
+	}
 
 	for _, pvc := range pvcs {
 		if _, ok := pvc.Annotations["lun"]; ok {
 			// skip LUNs
+			continue
+		}
+		if protected && pvc.Spec.DataSourceRef != nil && pvc.Spec.DataSourceRef.Kind == api.VSphereXcopyVolumePopulatorKind {
 			continue
 		}
 		var task *plan.Task
@@ -2785,6 +2801,9 @@ func (r *Migration) updatePopulatorCopyProgress(vm *plan.VMStatus, step *plan.St
 			return
 		}
 
+		if protected && taskSeen[taskName] {
+			continue
+		}
 		found := false
 		if task, found = step.FindTask(taskName); !found {
 			continue
@@ -2792,17 +2811,18 @@ func (r *Migration) updatePopulatorCopyProgress(vm *plan.VMStatus, step *plan.St
 
 		taskSeen[taskName] = true
 
-		if offloadInfo, offloadErr := r.builder.PopulatorOffloadInfo(pvc); offloadErr != nil {
-			r.Log.Info("Failed to get populator offload info", "pvc", pvc.Name, "error", offloadErr)
-		} else if len(offloadInfo) > 0 {
-			if task.Annotations == nil {
-				task.Annotations = make(map[string]string)
-			}
-			for k, v := range offloadInfo {
-				task.Annotations[k] = v
+		if !protected {
+			if offloadInfo, offloadErr := r.builder.PopulatorOffloadInfo(pvc); offloadErr != nil {
+				r.Log.Info("Failed to get populator offload info", "pvc", pvc.Name, "error", offloadErr)
+			} else if len(offloadInfo) > 0 {
+				if task.Annotations == nil {
+					task.Annotations = make(map[string]string)
+				}
+				for k, v := range offloadInfo {
+					task.Annotations[k] = v
+				}
 			}
 		}
-
 		if pvc.Status.Phase == core.ClaimBound {
 			task.Phase = api.StepCompleted
 			task.Reason = TransferCompleted
@@ -2819,7 +2839,7 @@ func (r *Migration) updatePopulatorCopyProgress(vm *plan.VMStatus, step *plan.St
 
 		percent := float64(transferredBytes/0x100000) / float64(task.Progress.Total)
 		newProgress := int64(percent * float64(task.Progress.Total))
-		if newProgress == task.Progress.Completed {
+		if !protected && newProgress == task.Progress.Completed {
 			pvcId := string(pvc.UID)
 			populatorFailed := r.isPopulatorPodFailed(pvcId, vm.ID)
 			if populatorFailed {

@@ -50,7 +50,7 @@ func runVSphere(ctx context.Context, cfg *rest.Config, kube kubernetes.Interface
 	httpClient.Timeout = 3 * time.Second
 	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	r := VSphereController{
-		Sessions: session.New(kube, settings.ControllerNamespace()), MetricsClient: httpClient,
+		metrics: metrics, Sessions: session.New(kube, settings.ControllerNamespace()), MetricsClient: httpClient,
 		Client: kube, Sources: sources, Namespace: settings.ControllerNamespace(),
 		Image: image, Resources: resources, MaxInFlight: limit,
 		LeaseNamespace: os.Getenv(settings.HostLeaseNamespace),
@@ -73,7 +73,7 @@ func (r *VSphereController) Run(ctx context.Context) (err error) {
 	defer queue.ShutDown()
 	enqueue := func(obj any) {
 		name := r.workName(translateObject(obj))
-		if strings.HasPrefix(name, work.Prefix) {
+		if strings.HasPrefix(name, work.Prefix) || strings.HasPrefix(name, work.DiskPrefix) {
 			queue.Add(name)
 		}
 	}
@@ -99,7 +99,7 @@ func (r *VSphereController) Run(ctx context.Context) (err error) {
 	if !cache.WaitForCacheSync(ctx.Done(), synced...) {
 		return ctx.Err()
 	}
-	if r.Sessions != nil && !r.Paused {
+	if r.Sessions != nil {
 		go wait.UntilWithContext(ctx, func(ctx context.Context) {
 			err := r.Sessions.Sweep(ctx)
 			if err != nil {

@@ -3,7 +3,9 @@
 package work
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"slices"
 
 	core "k8s.io/api/core/v1"
@@ -16,9 +18,10 @@ import (
 )
 
 const (
-	Version   = "v1"
-	Prefix    = "offload-work-"
-	Finalizer = "forklift.konveyor.io/offload-cleanup"
+	Version    = "v1"
+	DiskPrefix = "offload-disk-"
+	Prefix     = "offload-work-"
+	Finalizer  = "forklift.konveyor.io/offload-cleanup"
 )
 
 // Reference identifies a specific approved object revision.
@@ -123,4 +126,46 @@ func (r *Record) ValidateDataSource(vp *api.VSphereXcopyVolumePopulator) (err er
 		return liberr.New("offload data source does not belong to the registered PVC")
 	}
 	return
+}
+
+// Protected annotations distinguish terminal worker state from a confirmed handoff.
+const (
+	Recovery      = "RecoveryRequired"
+	AnnPVName     = "forklift.konveyor.io/offload-pv-name"
+	AnnPVUID      = "forklift.konveyor.io/offload-pv-uid"
+	AnnRetain     = "forklift.konveyor.io/offload-retain"
+	AnnCancel     = "forklift.konveyor.io/offload-cancel"
+	AnnCleaned    = "forklift.konveyor.io/offload-cleaned"
+	Canceled      = "Canceled"
+	AnnCopyResult = "forklift.konveyor.io/offload-copy-result"
+	AnnResult     = "forklift.konveyor.io/offload-result"
+	Succeeded     = "Succeeded"
+	Failed        = "Failed"
+)
+
+// AnnMetrics stores sanitized, advisory worker measurements on the protected work.
+const AnnMetrics = "forklift.konveyor.io/offload-metrics"
+
+// Status derives the reported outcome exclusively from the protected record.
+func Status(cm *core.ConfigMap) (status api.VSphereXcopyVolumePopulatorStatus) {
+	_ = json.Unmarshal([]byte(cm.Annotations[AnnMetrics]), &status)
+	status.Result = ""
+	switch cm.Annotations[AnnResult] {
+	case Succeeded:
+		if cm.Annotations[AnnCleaned] == "true" {
+			status.Result = "success"
+			status.Progress = "100"
+		}
+	case Failed:
+		status.Result = "failure"
+	case Canceled, Recovery:
+		status.Result = cm.Annotations[AnnResult]
+	}
+	return
+}
+
+// AssociationName identifies a disk independently of the target name or UID.
+func (r *Record) AssociationName() string {
+	hash := sha256.Sum256([]byte(fmt.Sprintf("%s/%s/%d", r.Migration.UID, r.Spec.VmId, r.DiskKey)))
+	return fmt.Sprintf("%s%x", DiskPrefix, hash[:16])
 }

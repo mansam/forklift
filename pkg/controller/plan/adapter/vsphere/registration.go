@@ -2,9 +2,7 @@ package vsphere
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
-	"fmt"
 	"math/rand"
 	"reflect"
 	"slices"
@@ -64,8 +62,7 @@ func (r *Builder) registerDisk(pvc *core.PersistentVolumeClaim, spec api.VSphere
 	}
 	// The association is independent of the target name. Persist the host
 	// before creating the PVC and each UID before the next create.
-	hash := sha256.Sum256([]byte(fmt.Sprintf("%s/%s/%d", r.Migration.UID, spec.VmId, diskKey)))
-	association := &core.ConfigMap{ObjectMeta: meta.ObjectMeta{Namespace: namespace, Name: fmt.Sprintf("offload-disk-%x", hash[:16])}}
+	association := &core.ConfigMap{ObjectMeta: meta.ObjectMeta{Namespace: namespace, Name: record.AssociationName()}}
 	err = offload.LiveReader(r.Client).Get(ctx, client.ObjectKeyFromObject(association), association)
 	var previous work.Record
 	switch {
@@ -122,6 +119,12 @@ func (r *Builder) registerDisk(pvc *core.PersistentVolumeClaim, spec api.VSphere
 	cm, err := r.ensureWork(association, &record)
 	if err != nil {
 		return
+	}
+	if cm.Annotations[work.AnnCancel] != "" || cm.Annotations[work.AnnResult] != "" && cm.Annotations[work.AnnResult] != work.Succeeded {
+		return liberr.New("protected disk execution stopped")
+	}
+	if cm.Annotations[work.AnnPVUID] != "" || cm.Annotations[work.AnnCopyResult] != "" || cm.Annotations[work.AnnResult] == work.Succeeded {
+		return nil
 	}
 	return r.ensureDiskCredential(cm, work.SecretName(record.TargetUID), data)
 }
@@ -188,6 +191,9 @@ func (r *Builder) ensureWork(association *core.ConfigMap, record *work.Record) (
 	err = offload.LiveReader(r.Client).Get(ctx, client.ObjectKeyFromObject(cm), existing)
 	switch {
 	case k8serr.IsNotFound(err) && uid == "":
+		if settings.Settings.RetainPopulatorPods {
+			cm.Annotations = map[string]string{work.AnnRetain: "true"}
+		}
 		err = r.Create(ctx, cm)
 		if err != nil {
 			return nil, liberr.Wrap(err)

@@ -28,6 +28,8 @@ import (
 	planapi "github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1/plan"
 	"github.com/kubev2v/forklift/pkg/controller/base"
 	plancontext "github.com/kubev2v/forklift/pkg/controller/plan/context"
+	"github.com/kubev2v/forklift/pkg/controller/plan/offload"
+	"github.com/kubev2v/forklift/pkg/controller/plan/offload/work"
 	"github.com/kubev2v/forklift/pkg/controller/plan/util"
 	libcnd "github.com/kubev2v/forklift/pkg/lib/condition"
 	liberr "github.com/kubev2v/forklift/pkg/lib/error"
@@ -233,6 +235,16 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 		result.RequeueAfter = 0
 		err = nil
 		return
+	}
+
+	// Archiving must also stop protected copies when the Provider or map
+	// needed to construct a migration context no longer exists.
+	if plan.Spec.Archived && offload.RequiresApproval(plan, nil) {
+		scope := work.Scope{Namespace: settings.ControllerNamespace(), Plan: plan.UID}
+		done, cleanupErr := scope.Cancel(ctx, &r)
+		if cleanupErr != nil || !done {
+			return reconcile.Result{RequeueAfter: PollReQ}, cleanupErr
+		}
 	}
 
 	// Postpone as needed.
@@ -464,6 +476,23 @@ func (r *Reconciler) execute(plan *api.Plan) (reQ time.Duration, err error) {
 	}
 	//
 	// Cancel.
+	if offload.RequiresApproval(plan, migration) && snapshot.Migration.UID != "" {
+		done := true
+		for _, vm := range plan.Status.Migration.VMs {
+			if !vm.HasCondition(Canceled) || vm.MarkedCompleted() || vm.ID == "" {
+				continue
+			}
+			scope := work.Scope{Namespace: settings.ControllerNamespace(), Plan: plan.UID, Migration: snapshot.Migration.UID, VM: vm.ID}
+			cleaned, cleanupErr := scope.Cancel(context.TODO(), r)
+			if cleanupErr != nil {
+				return NoReQ, cleanupErr
+			}
+			done = done && cleaned
+		}
+		if !done {
+			return PollReQ, nil
+		}
+	}
 	runner := Migration{Context: ctx}
 	err = runner.Cancel()
 	if err != nil {
@@ -943,6 +972,9 @@ func (r *Reconciler) deleteOrphanedResources(list client.ObjectList, labels clie
 		resource, ok := obj.(client.Object)
 		if !ok {
 			r.Log.Error(nil, "Unexpected object type during cleanup.", "kind", kind)
+			return nil
+		}
+		if pvc, ok := resource.(*core.PersistentVolumeClaim); ok && pvc.Spec.DataSourceRef != nil && pvc.Spec.DataSourceRef.Kind == api.VSphereXcopyVolumePopulatorKind {
 			return nil
 		}
 		// Preserve resources already owned by a migrated VirtualMachine.

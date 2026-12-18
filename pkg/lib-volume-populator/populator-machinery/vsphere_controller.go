@@ -2,11 +2,14 @@ package populator_machinery
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	core "k8s.io/api/core/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
@@ -27,9 +30,11 @@ import (
 )
 
 const (
+	annReserved  = "forklift.konveyor.io/offload-reserved"
+	workerGate   = "forklift.konveyor.io/offload-registration"
 	annPrimeUID  = "forklift.konveyor.io/offload-prime-uid"
-	annPVName    = "forklift.konveyor.io/offload-pv-name"
-	annPVUID     = "forklift.konveyor.io/offload-pv-uid"
+	annPVName    = work.AnnPVName
+	annPVUID     = work.AnnPVUID
 	annWorkerUID = "forklift.konveyor.io/offload-worker-uid"
 	annRecovery  = "forklift.konveyor.io/offload-recovery"
 )
@@ -37,6 +42,7 @@ const (
 // VSphereController reconciles only protected work on the installed cluster.
 // Both clients issue live requests to the same API server.
 type VSphereController struct {
+	metrics        *metricsManager
 	Client         kubernetes.Interface
 	Sources        client.Client
 	Paused         bool
@@ -62,19 +68,48 @@ func (r VSphereController) Reconcile(ctx context.Context, name string) (err erro
 		}
 		return liberr.Wrap(err)
 	}
+	if strings.HasPrefix(cm.Name, work.DiskPrefix) {
+		return r.retireAssociation(ctx, cm)
+	}
 	record, err := work.Parse(cm)
-	if err != nil || cm.DeletionTimestamp != nil {
+	if err != nil {
 		return
 	}
-	if r.Paused {
+	if cm.Annotations == nil {
+		cm.Annotations = map[string]string{}
+	}
+	if cm.Annotations[work.AnnResult] != "" {
+		// A missing or unwritable public CR must never prevent cleanup.
+		reportErr := r.report(ctx, cm, &record)
+		err = r.cleanupDisk(ctx, cm, &record)
+		if err != nil {
+			return
+		}
+		return reportErr
+	}
+	stop, _, err := r.ownerState(ctx, &record)
+	if err != nil {
 		return
+	}
+	if stop || cm.DeletionTimestamp != nil || cm.Annotations[work.AnnCancel] != "" {
+		cm.Annotations[work.AnnResult] = work.Canceled
+		return r.saveState(ctx, cm)
+	}
+	if cm.Annotations[work.AnnCopyResult] == work.Succeeded {
+		return r.handoff(ctx, cm, &record)
 	}
 	target, err := r.getPendingTarget(ctx, &record)
+	if errors.Is(err, errTargetChanged) {
+		return r.recoverDisk(ctx, cm, "TargetChanged")
+	}
 	if err != nil {
 		return
 	}
 	if cm.Annotations[annPVUID] != "" {
 		return r.reconcileWorker(ctx, cm, &record)
+	}
+	if r.Paused {
+		return
 	}
 	err = offload.RequireReady(r.Sources)
 	if err != nil {
@@ -181,9 +216,7 @@ func (r VSphereController) Reconcile(ctx context.Context, name string) (err erro
 	}
 	// Reserve the launch with an optimistic update before creating the pod.
 	// A lost create response must never trigger a second array operation.
-	if cm.Annotations == nil {
-		cm.Annotations = map[string]string{}
-	}
+	cm.Annotations[annReserved] = time.Now().UTC().Format(time.RFC3339)
 	cm.Annotations[annPrimeUID] = string(prime.UID)
 	cm.Annotations[annPVName] = volume.PV.Name
 	cm.Annotations[annPVUID] = string(volume.PV.UID)
@@ -192,34 +225,65 @@ func (r VSphereController) Reconcile(ctx context.Context, name string) (err erro
 		return liberr.Wrap(err)
 	}
 	pod, err := pods.Create(ctx, worker, meta.CreateOptions{})
+	if k8serr.IsForbidden(err) || k8serr.IsInvalid(err) || k8serr.IsBadRequest(err) {
+		cm.Annotations[work.AnnResult] = work.Failed
+		err = r.saveState(ctx, cm)
+		if err != nil {
+			return
+		}
+		return liberr.New("protected worker creation rejected")
+	}
 	if err != nil {
 		return liberr.New("protected offload worker creation uncertain, recovery required")
 	}
-	return r.saveWorker(ctx, cm, pod)
+	return r.saveWorker(ctx, cm, &record, pod)
 }
 
 func (r *VSphereController) reconcileWorker(ctx context.Context, cm *core.ConfigMap, record *work.Record) (err error) {
 	pod, err := r.Client.CoreV1().Pods(r.Namespace).Get(ctx, "populate-"+string(record.TargetUID), meta.GetOptions{})
 	if k8serr.IsNotFound(err) {
-		return liberr.New("protected worker lost, recovery required")
+		// A different replica may still be waiting for the Create response.
+		reserved, _ := time.Parse(time.RFC3339, cm.Annotations[annReserved])
+		if cm.Annotations[annWorkerUID] == "" {
+			if time.Since(reserved) < time.Minute {
+				return nil
+			}
+			// Without a durable UID no replica could have released the gate.
+			cm.Annotations[work.AnnResult] = work.Failed
+			return r.saveState(ctx, cm)
+		}
+		return r.recoverDisk(ctx, cm, "WorkerLost")
 	}
 	if err != nil {
 		return liberr.Wrap(err)
 	}
 	uid := cm.Annotations[annWorkerUID]
 	if !meta.IsControlledBy(pod, cm) || pod.UID == "" || uid != "" && uid != string(pod.UID) {
-		return liberr.New("protected worker identity changed")
+		return r.recoverDisk(ctx, cm, "WorkerReplaced")
 	}
 	if uid == "" {
-		return r.saveWorker(ctx, cm, pod)
+		return r.saveWorker(ctx, cm, record, pod)
 	}
-	if pod.DeletionTimestamp != nil || pod.Status.Phase == core.PodSucceeded || pod.Status.Phase == core.PodFailed {
+	if pod.Status.Phase == core.PodSucceeded || pod.Status.Phase == core.PodFailed {
+		return r.recordCopy(ctx, cm, pod)
+	}
+	if pod.DeletionTimestamp != nil {
 		return
 	}
-	if record.Spec.StorageVendorProduct == string(api.StorageVendorProductFlashSystem) {
-		return r.refreshSession(ctx, cm, record, pod, r.workerMetrics(ctx, pod))
+	if slices.Contains(pod.Spec.SchedulingGates, core.PodSchedulingGate{Name: workerGate}) {
+		return r.releaseWorker(ctx, cm, record, pod)
 	}
-	return
+	if r.metrics != nil {
+		r.metrics.operationStart(record.TargetUID)
+	}
+	body := r.workerMetrics(ctx, pod)
+	if record.Spec.StorageVendorProduct == string(api.StorageVendorProductFlashSystem) {
+		err = r.refreshSession(ctx, cm, record, pod, body)
+		if err != nil {
+			return
+		}
+	}
+	return r.progress(ctx, cm, record, body)
 }
 
 func (r *VSphereController) refreshSession(ctx context.Context, cm *core.ConfigMap, record *work.Record, pod *core.Pod, body string) (err error) {
@@ -235,12 +299,13 @@ func (r *VSphereController) refreshSession(ctx context.Context, cm *core.ConfigM
 	} else if !k8serr.IsNotFound(err) {
 		return liberr.New("unable to verify protected FlashSystem credentials")
 	}
+	cm.Annotations[work.AnnResult] = work.Recovery
 	cm.Annotations[annRecovery] = "SessionIdentityChanged"
 	_, err = r.Client.CoreV1().ConfigMaps(r.Namespace).Update(ctx, cm, meta.UpdateOptions{})
 	if err != nil {
 		return liberr.Wrap(err)
 	}
-	err = r.Client.CoreV1().Pods(r.Namespace).Delete(ctx, pod.Name, meta.DeleteOptions{Preconditions: &meta.Preconditions{UID: &pod.UID}})
+	err = r.Client.CoreV1().Pods(r.Namespace).Delete(ctx, pod.Name, deleteDiskObject(pod))
 	if err != nil && !k8serr.IsNotFound(err) {
 		return liberr.Wrap(err)
 	}
@@ -273,11 +338,84 @@ func (r *VSphereController) workerMetrics(ctx context.Context, pod *core.Pod) st
 	return string(body)
 }
 
-func (r *VSphereController) saveWorker(ctx context.Context, cm *core.ConfigMap, pod *core.Pod) (err error) {
-	cm.Annotations[annWorkerUID] = string(pod.UID)
-	_, err = r.Client.CoreV1().ConfigMaps(r.Namespace).Update(ctx, cm, meta.UpdateOptions{})
+func (r *VSphereController) checkWork(ctx context.Context, cm *core.ConfigMap, record *work.Record) (err error) {
+	stop, _, err := r.ownerState(ctx, record)
 	if err != nil {
-		err = liberr.Wrap(err)
+		return
+	}
+	if stop {
+		return liberr.New("protected work canceled")
+	}
+	live, err := r.Client.CoreV1().ConfigMaps(r.Namespace).Get(ctx, cm.Name, meta.GetOptions{})
+	if err != nil {
+		return liberr.Wrap(err)
+	}
+	if live.UID != cm.UID || live.ResourceVersion != cm.ResourceVersion || live.DeletionTimestamp != nil || live.Annotations[work.AnnCancel] != "" || live.Annotations[work.AnnResult] != "" {
+		return liberr.New("protected work changed")
+	}
+	return
+}
+
+func (r *VSphereController) saveWorker(ctx context.Context, cm *core.ConfigMap, record *work.Record, pod *core.Pod) (err error) {
+	err = r.checkWork(ctx, cm, record)
+	if err != nil {
+		return
+	}
+	cm.Annotations[annWorkerUID] = string(pod.UID)
+	cm, err = r.Client.CoreV1().ConfigMaps(r.Namespace).Update(ctx, cm, meta.UpdateOptions{})
+	if err != nil {
+		return liberr.Wrap(err)
+	}
+	return r.releaseWorker(ctx, cm, record, pod)
+}
+
+// A delayed Create cannot start a worker after cancellation or a controller crash.
+func (r *VSphereController) releaseWorker(ctx context.Context, cm *core.ConfigMap, record *work.Record, pod *core.Pod) (err error) {
+	if r.Paused {
+		return
+	}
+	if pod.UID == "" || pod.DeletionTimestamp != nil || !meta.IsControlledBy(pod, cm) || string(pod.UID) != cm.Annotations[annWorkerUID] {
+		return liberr.New("unregistered protected worker")
+	}
+	err = offload.RequireReady(r.Sources)
+	if err != nil {
+		return
+	}
+	prime, err := r.getPrime(ctx, cm, record)
+	if errors.Is(err, errPrimeChanged) {
+		return r.recoverDisk(ctx, cm, "PrimeChanged")
+	}
+	if err != nil {
+		return
+	}
+	if prime == nil || prime.DeletionTimestamp != nil || prime.Status.Phase != core.ClaimBound {
+		return r.recoverDisk(ctx, cm, "PrimeChanged")
+	}
+	pv, err := r.Client.CoreV1().PersistentVolumes().Get(ctx, cm.Annotations[annPVName], meta.GetOptions{})
+	if err != nil && !k8serr.IsNotFound(err) {
+		return liberr.Wrap(err)
+	}
+	if pv == nil || pv.DeletionTimestamp != nil || string(pv.UID) != cm.Annotations[annPVUID] || pv.Status.Phase != core.VolumeBound || !matchesClaim(pv.Spec.ClaimRef, prime.Namespace, prime.Name, prime.UID) {
+		return r.recoverDisk(ctx, cm, "VolumeChanged")
+	}
+	if record.Spec.StorageVendorProduct == string(api.StorageVendorProductFlashSystem) {
+		err = r.refreshSession(ctx, cm, record, pod, "")
+		if err != nil {
+			return
+		}
+	}
+	_, err = r.getPendingTarget(ctx, record)
+	if err != nil {
+		return
+	}
+	err = r.checkWork(ctx, cm, record)
+	if err != nil {
+		return
+	}
+	pod.Spec.SchedulingGates = slices.DeleteFunc(pod.Spec.SchedulingGates, func(g core.PodSchedulingGate) bool { return g.Name == workerGate })
+	_, err = r.Client.CoreV1().Pods(r.Namespace).Update(ctx, pod, meta.UpdateOptions{})
+	if err != nil {
+		return liberr.New("could not release protected worker")
 	}
 	return
 }
@@ -327,6 +465,7 @@ func (r *VSphereController) buildWorker(cm *core.ConfigMap, record *work.Record,
 		},
 		Spec: makePopulatePodSpec(prime.Name, work.SecretName(record.TargetUID)),
 	}
+	pod.Spec.SchedulingGates = []core.PodSchedulingGate{{Name: workerGate}}
 	pod.Spec.ServiceAccountName = VSphereWorkerServiceAccount
 	block := record.VolumeMode == core.PersistentVolumeBlock
 	pod.Spec.AutomountServiceAccountToken = ptr.To(block)
@@ -361,32 +500,41 @@ func (r *VSphereController) buildWorker(cm *core.ConfigMap, record *work.Record,
 	return pod
 }
 
+var errTargetChanged = errors.New("offload target or source changed")
+
 func (r *VSphereController) getPendingTarget(ctx context.Context, record *work.Record) (target *core.PersistentVolumeClaim, err error) {
 	target, err = r.getTarget(ctx, record)
 	if err != nil {
 		return
 	}
 	if target.Spec.VolumeName != "" || target.Status.Phase != "" && target.Status.Phase != core.ClaimPending {
-		return nil, liberr.New("offload target must still be pending")
+		return nil, errTargetChanged
 	}
 	return
 }
 
 func (r *VSphereController) getTarget(ctx context.Context, record *work.Record) (target *core.PersistentVolumeClaim, err error) {
 	target, err = r.Client.CoreV1().PersistentVolumeClaims(record.Target.Namespace).Get(ctx, record.Target.Name, meta.GetOptions{})
+	if k8serr.IsNotFound(err) {
+		return nil, errTargetChanged
+	}
 	if err != nil {
 		return nil, liberr.Wrap(err)
 	}
-	err = record.ValidatePVC(target)
-	if err != nil {
-		return
+	if record.ValidatePVC(target) != nil {
+		return nil, errTargetChanged
 	}
 	source := &api.VSphereXcopyVolumePopulator{}
 	err = r.Sources.Get(ctx, record.Target, source)
+	if k8serr.IsNotFound(err) {
+		return nil, errTargetChanged
+	}
 	if err != nil {
 		return nil, liberr.Wrap(err)
 	}
-	err = record.ValidateDataSource(source)
+	if record.ValidateDataSource(source) != nil {
+		return nil, errTargetChanged
+	}
 	return
 }
 
