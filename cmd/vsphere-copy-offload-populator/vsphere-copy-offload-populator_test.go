@@ -2,7 +2,11 @@ package main_test
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -17,6 +21,8 @@ import (
 	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/vim25/types"
 	"go.uber.org/mock/gomock"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 )
 
 func TestPopulator(t *testing.T) {
@@ -30,7 +36,7 @@ var _ = Describe("Populator", func() {
 		vmwareClient  *vmware_mocks.MockClient
 		storageClient *populator_mocks.MockStorageApi
 		underTest     populator.RemoteEsxcliPopulator
-		hostLocker    *populator_mocks.MockHostlocker
+		hostLocker    populator.Hostlocker
 		dummyHost     *object.HostSystem
 	)
 
@@ -50,7 +56,7 @@ var _ = Describe("Populator", func() {
 			StorageApi:    storageClient,
 		}
 		dummyHost = &object.HostSystem{
-			Common: object.NewCommon(nil, types.ManagedObjectReference{ServerGUID: "HostSystem:host-1000"}),
+			Common: object.NewCommon(nil, types.ManagedObjectReference{Type: "HostSystem", Value: "host-1000"}),
 		}
 	})
 
@@ -74,6 +80,9 @@ var _ = Describe("Populator", func() {
 			quitCh := make(chan error, 1)
 
 			tc.setup()
+			data := fmt.Sprintf(`{"name":"%s","volumeHandle":"disk-1"}`, tc.targetPVC)
+			volume, err := populator.ParseTargetVolume(base64.StdEncoding.EncodeToString([]byte(data)))
+			Expect(err).NotTo(HaveOccurred())
 
 			// Drain channels to prevent blocking
 			go func() {
@@ -88,7 +97,7 @@ var _ = Describe("Populator", func() {
 
 			go func() {
 				defer GinkgoRecover()
-				underTest.Populate(context.Background(), tc.sourceVmId, tc.migrationHost, tc.sourceVMDK, populator.PersistentVolume{Name: tc.targetPVC}, hostLocker, progressCh, xcopyUsedCh, quitCh)
+				underTest.Populate(context.Background(), tc.sourceVmId, tc.migrationHost, tc.sourceVMDK, volume, hostLocker, progressCh, xcopyUsedCh, quitCh)
 			}()
 
 			if tc.want != nil {
@@ -120,7 +129,7 @@ var _ = Describe("Populator", func() {
 				vmwareClient.EXPECT().GetDatastoreActiveAdapters(context.Background(), gomock.Any(), "my-ds", false).Return([]vmware.HostAdapter{{Name: "vmhb64", Id: "iqn.foobar"}}, nil)
 
 				storageClient.EXPECT().EnsureClonnerIgroup(gomock.Any(), gomock.Any()).Return(nil, nil)
-				storageClient.EXPECT().ResolvePVToLUN(populator.PersistentVolume{Name: "pvc-12345"}).Return(populator.LUN{}, fmt.Errorf("some error")).Times(1)
+				storageClient.EXPECT().ResolvePVToLUN(populator.PersistentVolume{Name: "pvc-12345", VolumeHandle: "disk-1"}).Return(populator.LUN{}, fmt.Errorf("some error")).Times(1)
 			},
 			want: fmt.Errorf("some error"),
 		}),
@@ -134,7 +143,7 @@ var _ = Describe("Populator", func() {
 				vmwareClient.EXPECT().GetDatastoreActiveAdapters(context.Background(), gomock.Any(), "my-ds", false).Return([]vmware.HostAdapter{{Name: "vmhb64", Id: "iqn.foobar"}}, nil)
 
 				storageClient.EXPECT().EnsureClonnerIgroup(gomock.Any(), gomock.Any()).Return(nil, nil)
-				storageClient.EXPECT().ResolvePVToLUN(populator.PersistentVolume{Name: "pvc-12345"}).Return(populator.LUN{NAA: "616263"}, nil)
+				storageClient.EXPECT().ResolvePVToLUN(populator.PersistentVolume{Name: "pvc-12345", VolumeHandle: "disk-1"}).Return(populator.LUN{NAA: "616263"}, nil)
 				storageClient.EXPECT().CurrentMappedGroups(populator.LUN{NAA: "616263"}, nil).Return(nil, fmt.Errorf("some error"))
 			},
 			want: fmt.Errorf("failed to fetch the current initiator groups of the lun : some error"),
@@ -172,11 +181,11 @@ var _ = Describe("Populator", func() {
 				vmwareClient.EXPECT().RunEsxCommand(gomock.Any(), gomock.Any(), gomock.Eq(vibVersionCmd)).Times(0)
 				vmwareClient.EXPECT().GetDatastoreActiveAdapters(context.Background(), gomock.Any(), "my-ds", false).Return([]vmware.HostAdapter{{Name: "vmhb64", Id: "iqn.foobar"}}, nil)
 				storageClient.EXPECT().EnsureClonnerIgroup(gomock.Any(), gomock.Any()).Return(nil, nil)
-				storageClient.EXPECT().ResolvePVToLUN(populator.PersistentVolume{Name: "pvc-12345"}).Return(populator.LUN{}, fmt.Errorf("some error")).Times(1)
+				storageClient.EXPECT().ResolvePVToLUN(populator.PersistentVolume{Name: "pvc-12345", VolumeHandle: "disk-1"}).Return(populator.LUN{}, fmt.Errorf("some error")).Times(1)
 			},
 			want: fmt.Errorf("some error"),
 		}),
-		Entry("working source and target", testCase{
+		Entry("block copy succeeds with only lease access", testCase{
 			sourceVmId: "my-vm",
 			sourceVMDK: "[my-ds] my-vm/vmdisk.vmdk",
 			targetPVC:  "pvc-12345",
@@ -186,10 +195,10 @@ var _ = Describe("Populator", func() {
 				vmwareClient.EXPECT().GetDatastoreActiveAdapters(context.Background(), gomock.Any(), "my-ds", false).Return([]vmware.HostAdapter{{Name: "vmhbatest", Id: "iqn.foobar"}}, nil)
 
 				storageClient.EXPECT().EnsureClonnerIgroup(gomock.Any(), gomock.Any()).Return(nil, nil)
-				storageClient.EXPECT().ResolvePVToLUN(gomock.Any()).Return(populator.LUN{NAA: "naa.616263"}, nil)
+				storageClient.EXPECT().ResolvePVToLUN(populator.PersistentVolume{Name: "pvc-12345", VolumeHandle: "disk-1"}).Return(populator.LUN{NAA: "naa.616263"}, nil)
 				storageClient.EXPECT().CurrentMappedGroups(gomock.Any(), gomock.Any()).Return([]string{}, nil)
 				storageClient.EXPECT().MapTarget(gomock.Any(), nil).Return(populator.LUN{NAA: "naa.616263"}, nil)
-				// Mock rescan device list call (happens inside hostLocker.WithLock) - returns "on" status
+				// The real lease guard performs the rescan before copying.
 				vmwareClient.EXPECT().RunEsxCommand(gomock.Any(), gomock.Any(), []string{"storage", "core", "device", "list", "-d", "naa.616263"}).Return([]esx.Values{{"Status": {"on"}}}, nil).Times(1)
 				vmwareClient.EXPECT().RunEsxCommand(gomock.Any(), gomock.Any(),
 					[]string{"vmkfstools", "clone", "-s", "/vmfs/volumes/my-ds/my-vm/vmdisk.vmdk", "-t", "/vmfs/devices/disks/naa.616263"}).
@@ -203,13 +212,49 @@ var _ = Describe("Populator", func() {
 				vmwareClient.EXPECT().RunEsxCommand(gomock.Any(), gomock.Any(), []string{"storage", "core", "device", "detached", "remove", "-d", "naa.616263"}).Return(nil, nil)
 				vmwareClient.EXPECT().RunEsxCommand(gomock.Any(), gomock.Any(), []string{"storage", "core", "adapter", "rescan", "-t", "delete", "-A", "vmhbatest"}).Return(nil, nil)
 				storageClient.EXPECT().UnmapTarget(gomock.Any(), gomock.Any()).Return(nil)
-				// Mock hostLocker to actually execute the callback function
-				hostLocker.EXPECT().WithLock(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-					func(ctx context.Context, hostID string, work func(context.Context) error) error {
-						return work(ctx)
-					})
+				client, err := kubernetes.NewForConfig(&rest.Config{Host: "https://fixture.invalid", Transport: leaseOnlyTransport{}})
+				Expect(err).NotTo(HaveOccurred())
+				hostLocker = populator.NewHostLeaseLocker(client)
 			},
 			want: nil,
 		}),
 	)
+
+	It("copies an NFS file with no Kubernetes client or API token", func() {
+		array := &fileArray{}
+		worker, err := populator.NewNFSPopulator(array, vmwareClient, populator.CopyContext{})
+		Expect(err).NotTo(HaveOccurred())
+		payload := `{"name":"pv-a","volumeHandle":"file-1","volumeAttributes":{"backend":"pure_fa_file"}}`
+		volume, err := populator.ParseTargetVolume(base64.StdEncoding.EncodeToString([]byte(payload)))
+		Expect(err).NotTo(HaveOccurred())
+		err = worker.Populate(context.Background(), "vm", "", "[ds] vm/disk.vmdk", volume, nil, make(chan uint64, 1), make(chan int, 1), make(chan error, 1))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(array.destination.VolumeHandle).To(Equal("file-1"))
+		Expect(array.destination.VolumeAttributes).To(HaveKeyWithValue("backend", "pure_fa_file"))
+	})
 })
+
+type fileArray struct {
+	destination populator.PersistentVolume
+}
+
+func (a *fileArray) NFSCopy(_ vmware.Client, _, _ string, pv populator.PersistentVolume, _ chan<- uint64) error {
+	a.destination = pv
+	return nil
+}
+
+// The synthetic API denies PV, PVC and all other non-lease operations.
+type leaseOnlyTransport struct{}
+
+func (leaseOnlyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	code, body := http.StatusForbidden, `{"kind":"Status","status":"Failure","reason":"Forbidden","code":403}`
+	if strings.HasPrefix(req.URL.Path, "/apis/coordination.k8s.io/v1/namespaces/") && strings.Contains(req.URL.Path, "/leases") {
+		switch req.Method {
+		case http.MethodGet:
+			code, body = http.StatusNotFound, `{"kind":"Status","status":"Failure","reason":"NotFound","code":404}`
+		case http.MethodPost, http.MethodPut:
+			code, body = http.StatusOK, `{"kind":"Lease","apiVersion":"coordination.k8s.io/v1","metadata":{"name":"esxi-lock-hostsystem-host-1000-slot-0"}}`
+		}
+	}
+	return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
