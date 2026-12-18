@@ -2478,6 +2478,17 @@ var _ = Describe("excludeDisks", func() {
 			Expect(pvcs[0].Annotations[planbase.AnnDiskSource]).To(Equal(keptDiskFile))
 		})
 
+		It("CsiImportPVCs rejects an unapproved CSI disk before resolving the backing", func() {
+			vm := twoDiskVM()
+			b := createBuilder()
+			b.Source.Inventory = &mockInventory{ds: model.Datastore{Resource: model.Resource{ID: keptDatastore}}, vm: vm}
+			b.Map.Storage = storageMap(keptDatastore, &v1beta1.OffloadPlugin{CsiVolumeImport: &v1beta1.CsiVolumeImport{SecretRef: "array"}})
+			b.Map.Storage.Spec.Map[0].Destination.StorageClass = ""
+			pvcs, err := b.CsiImportPVCs(ref.Ref{ID: vm.ID}, nil)
+			Expect(err).To(MatchError(ContainSubstring("offload")))
+			Expect(pvcs).To(BeEmpty())
+		})
+
 		It("CsiImportPVCs should omit the excluded disk", func() {
 			// CsiImportPVCs only emits PVCs for disks whose datastore has CsiVolumeImport.
 			// Mapping CSI onto the excluded disk alone keeps this hermetic: the kept disk

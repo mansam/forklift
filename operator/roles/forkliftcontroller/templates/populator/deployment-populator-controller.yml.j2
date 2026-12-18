@@ -19,6 +19,8 @@ spec:
           image: "{{ populator_controller_image_fqin or lookup('env', 'POPULATOR_CONTROLLER_IMAGE') or lookup('env', 'RELATED_IMAGE_POPULATOR_CONTROLLER') }}"
           imagePullPolicy: {{ image_pull_policy }}
           env:
+          - name: OFFLOAD_API_SERVICE
+            value: "{{ api_service_name }}"
           - name: POD_NAMESPACE
             valueFrom:
                 fieldRef:

@@ -26,6 +26,7 @@ import (
 	appliancectrl "github.com/kubev2v/forklift/pkg/controller/copyappliance"
 	planbase "github.com/kubev2v/forklift/pkg/controller/plan/adapter/base"
 	plancontext "github.com/kubev2v/forklift/pkg/controller/plan/context"
+	"github.com/kubev2v/forklift/pkg/controller/plan/offload"
 	utils "github.com/kubev2v/forklift/pkg/controller/plan/util"
 	"github.com/kubev2v/forklift/pkg/controller/provider/model/vsphere"
 	"github.com/kubev2v/forklift/pkg/controller/provider/web"
@@ -2162,6 +2163,9 @@ func (r *Builder) buildCsiImportPVC(
 		return nil, liberr.New("CSI import plugin not configured for storage pair")
 	}
 
+	if err := r.ValidateOffload(); err != nil {
+		return nil, err
+	}
 	csiCfg := mapped.OffloadPlugin.CsiVolumeImport
 	r.Log.V(2).Info("CSI import: processing disk", "disk", disk.File, "vendor", csiCfg.StorageVendorProduct, "secretRef", csiCfg.SecretRef)
 
@@ -2194,9 +2198,9 @@ func (r *Builder) buildCsiImportPVC(
 
 	// Read storage credentials from the secret in the source provider's namespace
 	storageSecret := &core.Secret{}
-	if err = r.Destination.Get(ctx, client.ObjectKey{
+	if err = offload.LiveReader(r.Client).Get(ctx, client.ObjectKey{
 		Name:      csiCfg.SecretRef,
-		Namespace: r.Source.Provider.Namespace,
+		Namespace: r.Map.Storage.Spec.Provider.Source.Namespace,
 	}, storageSecret); err != nil {
 		return nil, liberr.Wrap(err, "secretRef", csiCfg.SecretRef)
 	}

@@ -37,6 +37,10 @@ spec:
         command:
         - /usr/local/bin/forklift-controller
         env:
+        - name: OFFLOAD_API_SERVICE
+          value: "{{ api_service_name }}"
+        - name: OFFLOAD_CONTROLLER_SERVICE_ACCOUNT
+          value: "{{ controller_service_name }}"
         - name: POD_NAMESPACE
           valueFrom:
             fieldRef:

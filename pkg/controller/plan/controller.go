@@ -184,6 +184,11 @@ type Reconciler struct {
 	APIReader client.Reader
 }
 
+// GetAPIReader returns the uncached reader for privileged offload checks.
+func (r *Reconciler) GetAPIReader() client.Reader {
+	return r.APIReader
+}
+
 // Reconcile a Plan CR.
 // Note: Must not a pointer receiver to ensure that the
 // logger and other state is not shared.
@@ -258,7 +263,7 @@ func (r Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (r
 
 	// Set PopulatorDataSource with labels when needed
 	// must be after Referenced data is set (in 'validate')
-	if _, ok := plan.Annotations[AnnPopulatorLabels]; !ok {
+	if _, ok := plan.Annotations[AnnPopulatorLabels]; !ok && !plan.Status.HasCondition(offloadNotAuthorized) {
 		r.setPopulatorDataSourceLabels(plan)
 	}
 
@@ -420,6 +425,9 @@ func (r *Reconciler) execute(plan *api.Plan) (reQ time.Duration, err error) {
 		return
 	}
 	if migration != nil {
+		if !r.authorizeOffload(plan, migration) {
+			return base.SlowReQ, nil
+		}
 		ctx.SetMigration(migration)
 		r.matchSnapshot(ctx)
 		r.Log.Info(
@@ -472,6 +480,9 @@ func (r *Reconciler) execute(plan *api.Plan) (reQ time.Duration, err error) {
 	// Select the next pending migration as the (active) migration.
 	if migration == nil && len(pending) > 0 {
 		migration = pending[0]
+		if !r.authorizeOffload(plan, migration) {
+			return base.SlowReQ, nil
+		}
 		ctx.SetMigration(migration)
 		snapshot = r.newSnapshot(ctx)
 		plan.Status.DeleteCondition(Failed, Canceled)
