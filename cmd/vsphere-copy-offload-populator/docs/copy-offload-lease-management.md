@@ -11,43 +11,30 @@ To prevent overloading ESXi hosts during concurrent migrations, the vsphere-copy
 
 ### Configuration
 
-Host lease behavior can be configured via the ForkliftController CR:
+A release administrator [installs the dedicated pool](../../../docs/protected-vsphere-offload.md#prepare-the-installation).
+The operator defaults to `forklift-<installation namespace>-leases`. To use a
+custom namespace, set the following ForkliftController fields before installing
+the worker RBAC.
 
 ```yaml
-apiVersion: forklift.konveyor.io/v1beta1
-kind: ForkliftController
-metadata:
-  name: forklift-controller
-  namespace: openshift-mtv
 spec:
-  controller_host_lease_namespace: "openshift-mtv"        # Namespace for lease objects (default: openshift-mtv)
-  controller_host_lease_duration_seconds: 10              # Lease duration in seconds (default: 10)
+  controller_host_lease_namespace: forklift-custom-rescans
+  controller_host_lease_duration_seconds: 10
 ```
 
-These settings are propagated to the populator pods via environment variables and control:
-- **HOST_LEASE_NAMESPACE**: The namespace where lease objects are created (should be consistent across all migrations)
-- **HOST_LEASE_DURATION_SECONDS**: How long a lease is held before auto-expiring
-
-### Default Behavior
-
-If not configured, the system uses these defaults:
-- Namespace: `openshift-mtv` (same namespace as the migration infrastructure)
-- Duration: `10 seconds` (balances responsiveness with operation duration)
-- Max concurrent holders: `2` per ESXi host (hardcoded)
+The populator controller passes `HOST_LEASE_NAMESPACE` and the configured
+`HOST_LEASE_DURATION_SECONDS` to block workers. There are two slots per
+ESXi host and the duration defaults to ten seconds. Keep a single pool
+across Plans. Drain every operation before changing the namespace. Keep
+other Leases and all credentials out of the pool. NFS workers have no
+token. FlashSystem sessions use protected Secrets in the installation.
 
 ### Monitoring Leases
 
-You can view active leases to see which populators are working on which hosts:
+An administrator can inspect `holderIdentity`, `renewTime` and
+`leaseDurationSeconds` in the actual pool.
 
-```bash
-# View all ESXi host leases
-oc get leases -n openshift-mtv | grep esxi-lock
-
-# Get details of a specific lease
-oc get lease esxi-lock-host-1234-slot-0 -n openshift-mtv -o yaml
+```sh
+oc get leases -n "$pool"
+oc get lease esxi-lock-host-1234-slot-0 -n "$pool" -o yaml
 ```
-
-Each lease shows:
-- **holderIdentity**: The populator pod holding the lease
-- **renewTime**: Last time the lease was renewed
-- **leaseDurationSeconds**: How long until auto-expiration

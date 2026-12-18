@@ -55,8 +55,6 @@ func runVSphere(ctx context.Context, cfg *rest.Config, kube kubernetes.Interface
 		Image: image, Resources: resources, MaxInFlight: limit,
 		LeaseNamespace: os.Getenv(settings.HostLeaseNamespace),
 		LeaseDuration:  os.Getenv(settings.HostLeaseDurationSeconds),
-		// Remain quiescent until release verification and cleanup are installed.
-		Paused: true,
 	}
 	return r.Run(ctx)
 }

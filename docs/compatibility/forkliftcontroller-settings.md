@@ -58,7 +58,7 @@ Feature gates enable or disable specific Forklift capabilities.
 |---------|---------|---------------------|-------------|
 | `controller_vsphere_incremental_backup` | `true` | `FEATURE_VSPHERE_INCREMENTAL_BACKUP` | Enable CBT-based incremental backup for vSphere warm migrations |
 | `controller_ovirt_warm_migration` | `true` | `FEATURE_OVIRT_WARM_MIGRATION` | Enable warm migration from oVirt |
-| `feature_copy_offload` | `false` | `FEATURE_COPY_OFFLOAD` | Enable storage copy offload (XCOPY) |
+| `feature_copy_offload` | `"true"` | `FEATURE_COPY_OFFLOAD` | Offload also requires [release approval](../protected-vsphere-offload.md) |
 | `feature_ocp_live_migration` | `false` | `FEATURE_OCP_LIVE_MIGRATION` | Enable OpenShift cross-cluster live migration |
 | `feature_vmware_system_serial_number` | `true` | `FEATURE_VMWARE_SYSTEM_SERIAL_NUMBER` | Use VMware system serial number for migrated VMs |
 | `controller_static_udn_ip_addresses` | `false` | `FEATURE_STATIC_UDN_IP_ADDRESSES` | Enable static IP addresses with User Defined Networks |
@@ -260,7 +260,7 @@ For storage copy offload (XCOPY) feature:
 
 | Setting | Default | Environment Variable | Description |
 |---------|---------|---------------------|-------------|
-| `controller_host_lease_namespace` | `openshift-mtv` | `HOST_LEASE_NAMESPACE` | Namespace for host lease objects |
+| `controller_host_lease_namespace` | `forklift-<installation namespace>-leases` | `HOST_LEASE_NAMESPACE` | Dedicated pool for block worker rescans |
 | `controller_host_lease_duration_seconds` | `10` | `HOST_LEASE_DURATION_SECONDS` | Host lease duration |
 
 ---

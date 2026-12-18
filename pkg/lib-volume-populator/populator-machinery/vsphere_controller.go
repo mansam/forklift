@@ -111,21 +111,9 @@ func (r VSphereController) Reconcile(ctx context.Context, name string) (err erro
 	if r.Paused {
 		return
 	}
-	err = offload.RequireReady(r.Sources)
+	err = offload.RequireWorkerReady(r.Sources, r.Namespace, record.Target.Namespace, r.Image, r.LeaseNamespace)
 	if err != nil {
 		return
-	}
-	ns := r.LeaseNamespace
-	if ns == r.Namespace || ns == record.Target.Namespace || ns == "default" || strings.HasPrefix(ns, "kube-") ||
-		strings.HasPrefix(ns, "openshift-") || len(k8svalidation.IsDNS1123Label(ns)) != 0 {
-		return liberr.New("offload requires a dedicated rescan Lease namespace")
-	}
-	pool, err := r.Client.CoreV1().Namespaces().Get(ctx, ns, meta.GetOptions{})
-	if err != nil {
-		return liberr.Wrap(err)
-	}
-	if pool.DeletionTimestamp != nil || pool.Labels["forklift.konveyor.io/rescan-for"] != r.Namespace {
-		return liberr.New("offload rescan namespace does not match this installation")
 	}
 	sc, err := r.Client.StorageV1().StorageClasses().Get(ctx, record.StorageClass, meta.GetOptions{})
 	if err != nil {
@@ -377,7 +365,13 @@ func (r *VSphereController) releaseWorker(ctx context.Context, cm *core.ConfigMa
 	if pod.UID == "" || pod.DeletionTimestamp != nil || !meta.IsControlledBy(pod, cm) || string(pod.UID) != cm.Annotations[annWorkerUID] {
 		return liberr.New("unregistered protected worker")
 	}
-	err = offload.RequireReady(r.Sources)
+	block := record.VolumeMode == core.PersistentVolumeBlock
+	if pod.Spec.ServiceAccountName != VSphereWorkerServiceAccount || ptr.Deref(pod.Spec.AutomountServiceAccountToken, !block) != block ||
+		len(pod.Spec.Containers) != 1 || len(pod.Spec.InitContainers) > 0 || pod.Spec.Containers[0].Image != r.Image ||
+		block && !slices.Contains(pod.Spec.Containers[0].Env, core.EnvVar{Name: settings.HostLeaseNamespace, Value: r.LeaseNamespace}) {
+		return liberr.New("protected worker does not match the configured identity, image or Lease namespace")
+	}
+	err = offload.RequireWorkerReady(r.Sources, r.Namespace, record.Target.Namespace, r.Image, r.LeaseNamespace)
 	if err != nil {
 		return
 	}

@@ -18,8 +18,16 @@ A command-line utility to automate VM creation, Kubernetes populator setup, and 
 
 ## Prerequisites
 
+Use an isolated lab with a fresh, private test namespace, dedicated accounts,
+and ESXi hosts separate from production. The launcher creates credential
+Secrets and a local Lease pool. The launcher principal needs permission to
+read StorageClasses, PVCs and PVs and to create the fixture, including
+namespaced RBAC. Review and retire any unused legacy `populator-binding`
+ClusterRoleBinding and `populator` ClusterRole before testing. Never grant
+those privileges to the worker.
+
 - Linux/macOS with Bash
-- [Go](https://golang.org/) ≥1.18 in your `PATH`
+- [Go](https://golang.org/) ≥1.26 in your `PATH`
 - [`kubectl`](https://kubernetes.io/docs/tasks/tools/) in your `PATH` (or will be installed to `$(GOPATH)/bin`)
 - [`yq`](https://github.com/mikefarah/yq) for parsing YAML
 - **A running Kubernetes / OCP cluster** with:
@@ -36,7 +44,7 @@ A command-line utility to automate VM creation, Kubernetes populator setup, and 
 1. **Clone the repo**
 ```bash
    git clone https://github.com/kubev2v/forklift.git
-   cd cmd/vsphere-copy-offload-populator/certificate-tool 
+   cd forklift/cmd/vsphere-copy-offload-populator/certificate-tool
 ```
 2. **Build the binary**
 ```bash
@@ -51,22 +59,13 @@ A command-line utility to automate VM creation, Kubernetes populator setup, and 
    vi assets/config/static_values.yaml
 ```
 
-2. **Edit the .env file**
-```bash
-   vi assets/config/.env
-```
-3. **Ensure these environment variables are set (either in .env or your shell):**
-```bash
-   STORAGE_USERNAME
-   STORAGE_PASSWORD
-   STORAGE_HOSTNAME
-   GOVMOMI_USERNAME
-   GOVMOMI_PASSWORD
-   GOVMOMI_HOSTNAME
-```
-The Makefile will load CONFIG_FILE (static_values.yaml) and .env automatically.
+2. Set `test-namespace`, `kubeconfig`, `storage-class-name` and
+   `test-populator-image` (full verified digest reference) in the config.
+   Keep `secret-name: populator-secret`. Use trusted TLS endpoints and the
+   password inputs below. Check the vendor and disk fixtures in the test
+   plan before running it.
 
-4. **Get a  vmdk file (you can use your own or run the following script)**
+3. **Get a  vmdk file (you can use your own or run the following script)**
 ```bash
   podman pull quay.io/amitos/fedora-vmdk
   podman create --name fedora-vmdk-container quay.io/amitos/fedora-vmdk:latest
@@ -84,7 +83,7 @@ Set the VMDK_PATH variable in your Makefile (or environment) to point to this fi
 
 The certificate-tool supports flexible password management with three options:
 
-#### Option 1: Password Files (Recommended for Production)
+#### Option 1: Password Files (Restricted lab automation)
 Specify paths to password files in your configuration:
 
 ```yaml
@@ -144,7 +143,23 @@ You are now ready to run the tests.
     make test-xcopy
    ```
 
-Runs the complete xcopy test workflow.
+The `prepare` step creates the `forklift-cert-worker` ServiceAccount and
+`forklift-cert-lease` Role and RoleBinding. Verify that only Lease
+get/create/update in the test namespace is granted. The launcher resolves
+the bound claim and CSI PV, checks their UIDs and passes `--target-volume`
+as base64 JSON containing `name`, `volumeHandle` and selected
+`volumeAttributes`. Delayed binding can create a credential-free consumer.
+Block workers use the lab Lease pool. Filesystem workers have no API token.
+
+Only the FlashSystem lab launcher sets `--standalone-flashsystem` for a
+dedicated login. Managed workers use a read-only projected session and
+must never receive that flag or an array password. Do not launch static
+worker manifests. Replace the retired `test-copy-using-cli*`, `test-flashsystem`
+and `test-flashsystem-rdm` worker Make targets with `make test-xcopy` from
+this directory. After testing, validate
+disk contents and ownership, settle every array operation and retire the
+lab credentials, grants, namespace and fixtures. A standalone run does
+not verify the [managed release](../../../docs/protected-vsphere-offload.md).
 
 ## Commands
 
@@ -153,7 +168,7 @@ Runs the complete xcopy test workflow.
 
 ## Security Best Practices
 
-1. **For Production**: Use explicit password files in secure locations with restricted permissions:
+1. **For automation**: Use explicit password files in secure locations with restricted permissions:
    ```bash
    chmod 600 /path/to/password-file.txt
    chown root:root /path/to/password-file.txt
@@ -172,7 +187,6 @@ Runs the complete xcopy test workflow.
 4. **Use different password storage methods for different environments**:
    - **Dev/Test**: Interactive prompts with local `.passwords/` storage
    - **CI/CD**: Environment variables or secure secret management
-   - **Production**: Dedicated password files in secure locations
 
 5. **Regularly rotate passwords** and update the corresponding files or saved passwords
 

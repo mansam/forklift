@@ -12,6 +12,7 @@ import (
 	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/simulator"
 	admission "k8s.io/api/admissionregistration/v1"
+	apps "k8s.io/api/apps/v1"
 	auth "k8s.io/api/authorization/v1"
 	core "k8s.io/api/core/v1"
 	storage "k8s.io/api/storage/v1"
@@ -96,6 +97,7 @@ var _ = Describe("vSphere offload credential exports", func() {
 		Settings.VirtV2vContainerLimitsMemory = "512Mi"
 		DeferCleanup(func() { *Settings = original })
 		Expect(admission.AddToScheme(k.Scheme())).To(Succeed())
+		Expect(apps.AddToScheme(k.Scheme())).To(Succeed())
 		vm = &planapi.VMStatus{}
 		vm.Ref = ref.Ref{ID: "vm-17", Name: "guest"}
 		vm.Warm = &planapi.Warm{}

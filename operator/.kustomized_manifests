@@ -6888,6 +6888,14 @@ rules:
   verbs:
   - get
 - apiGroups:
+  - admissionregistration.k8s.io
+  resourceNames:
+  - forklift-api-offload
+  resources:
+  - mutatingwebhookconfigurations
+  verbs:
+  - get
+- apiGroups:
   - forklift.konveyor.io
   resources:
   - '*'
@@ -7267,6 +7275,22 @@ rules:
   - forklift-api-offload
   resources:
   - validatingwebhookconfigurations
+  verbs:
+  - get
+- apiGroups:
+  - admissionregistration.k8s.io
+  resourceNames:
+  - forklift-api-offload
+  resources:
+  - mutatingwebhookconfigurations
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resourceNames:
+  - forklift-populator
+  resources:
+  - serviceaccounts
   verbs:
   - get
 - apiGroups:

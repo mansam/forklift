@@ -9,3 +9,5 @@ This guide will provide you with hands-on exposure to OpenShift Migration Toolin
 [Section 3 - Metrics Reference](./metrics-reference.md)<br>
 
 [Release administrators — Contain legacy vSphere copy offload](./legacy-offload-containment.md)
+
+[Release administrators — Verify and operate protected vSphere offload](./protected-vsphere-offload.md)

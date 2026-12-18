@@ -4,7 +4,7 @@
 
 - [Forklift Controller](#forklift-controller)
 - [Populator Controller](#populator-controller)
-- [VSphereXcopyVolumePopulator Resource](#vspherexcopyvolumepopoulator-resource)
+- [VSphereXcopyVolumePopulator Resource](#vspherexcopyvolumepopulator-resource)
 - [vmkfstools-wrapper](#vmkfstools-wrapper)
 - [Setup Copy Offload](#setup-copy-offload)
 - [Supported Storage Providers](#supported-storage-providers)
@@ -36,57 +36,28 @@
 - [Refreshing vendored storage SDKs](#refreshing-vendored-storage-sdks)
 
 ## Forklift Controller
-When the feature flag `feature_copy_offload` is true (on by default), the controller
-consult the storagemaps offload plugin configuration, to decided if VM disk from
-VMWare could be copied by the storage backend(offloaded) into the newly created PVC.
-When the controller creates the PVC for the v2v pod it will also create
-a volume popoulator resource of type VSphereXcopyVolumePopulator and set
-the filed `dataSourceRef` in the PVC to reference it.
+
+Start with the [protected offload release procedure](../../docs/protected-vsphere-offload.md).
+All offload is paused until a release administrator verifies the installation.
+The Plan controller resolves credentials in the source Provider namespace,
+creates the target PVC and local data source, and records their UIDs with
+the approved execution inputs in the protected installation namespace.
 
 ## Populator Controller
-Added a new populator controller for the resource VSPhereXcopyVolumePopulator
+
+Only protected work can start vSphere XCOPY or NFS array copy. The populator
+controller provisions a prime claim, verifies its CSI volume, and starts a
+worker in the installation namespace. It hands the PV to the original target
+UID after a successful copy. A warm CDI importer still needs a separately
+authorized login in the target. Other populators retain their existing
+placement and ServiceAccount behavior.
 
 ## VSphereXcopyVolumePopulator Resource
-A new populator implementation under cmd/vsphere-copy-offload-populator
-is a cli program that runs in a container that is responsible to perform
-XCOPY to efficiently copy data from a VMDK to the target PVC. See the
-flow chart below.
-The populator uses the storage API (configurable) to map the PVC to an ESX 
-then uses Vsphere API to call functions on the ESX to perform the actual
-XCOPY command (provided that VAAI and accelerations is enabled on that
-ESX).
 
-Example of the new resource and a PVC referencing it:
-```
-
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: my-pvc
-  namespace: default
-spec:
-  resources:
-    requests:
-      storage: 100000Mi
-  dataSourceRef:
-    apiGroup: forklift.konveyor.io
-    kind: VSphereXcopyVolumePopulator
-    name: vm-1-xcopy-1
-  storageClassName: sc-1  
-  volumeMode: Block
-  volumeName: pvc-6dff02f2-de63-40ab-a534-3bd5a7b47f82
----
-apiVersion: forklift.konveyor.io/v1beta1
-kind: VSphereXcopyVolumePopulator
-metadata:
-  name: vm-1-xcopy-1 
-  namespace: default
-spec:
-  secretRef: vantara-secret 
-  storageVendorProduct: vantara
-  targetPVC: my-pvc 
-  vmdkPath: '[my-vsphere-ds] vm-1/vm-1.vmdk'
-```
+This controller-written data source reports progress in the target namespace.
+Never create it by hand, change its execution fields or copy an array Secret
+into the target. An existing data source cannot authorize a worker. Use the
+[certification launcher](certificate-tool/README.md) for standalone testing.
 
 ## vmkfstools-wrapper
 An ESXi CLI extension that exposes the vmkfstools clone operation to API interaction.
@@ -98,21 +69,11 @@ Alternative, that wrapper can be invoked using SSH. See [SSH Method](#ssh-method
 
 ## Setup Copy Offload
 
-1. Verify the feature flag is enabled (it is enabled by default):
-   ```bash
-   oc get forkliftcontrollers.forklift.konveyor.io forklift-controller -n openshift-mtv -o jsonpath='{.spec.feature_copy_offload}'
-   ```
-
-   If you need to explicitly enable or disable it:
-   ```bash
-   # To enable (if not already enabled)
-   oc patch forkliftcontrollers.forklift.konveyor.io forklift-controller --type merge -p '{"spec": {"feature_copy_offload": "true"}}' -n openshift-mtv
-
-   # To disable (if you want to opt-out)
-   oc patch forkliftcontrollers.forklift.konveyor.io forklift-controller --type merge -p '{"spec": {"feature_copy_offload": "false"}}' -n openshift-mtv
-   ```
-
-2. Create a `StorageMap` according to [this section](#matching-pvc)
+1. Complete the [release checks](../../docs/protected-vsphere-offload.md)
+   for a local destination. Keep the installation and Lease namespaces
+   separate from all migration targets.
+2. Have an authorized map editor create the [StorageMap](#matching-pvc-with-datastores-to-deduce-copy-offload-support)
+   with the approved Provider pair and every required Secret reference.
 
 3. Create a plan and make sure to edit the mapping section and set the name to the `StorageMap` previously created.
 
@@ -365,14 +326,11 @@ VVol datastores use CSI import in the same migration plan.
 
 ### Setup CSI Volume Import
 
-#### 1. Apply the updated StorageMap CRD
+#### 1. Verify the protected release
 
-CSI Volume Import requires the `csiVolumeImport` field in the StorageMap CRD. If your
-cluster was deployed before this feature, apply the updated CRD:
-
-```bash
-oc apply -f https://raw.githubusercontent.com/kubev2v/forklift/main/operator/config/crd/bases/forklift.konveyor.io_storagemaps.yaml
-```
+Use the StorageMap CRD with `csiVolumeImport` from the matched release.
+The same feature flag, release approval and StorageMap authorization apply
+even when the Plan contains only CSI imports.
 
 #### 2. Create a storage credentials secret
 
@@ -705,7 +663,7 @@ SSH keys are automatically generated and stored when you create or update a vSph
 
 - **2048-bit RSA key pairs** are generated automatically
 - Keys are stored in **separate Kubernetes secrets** in the Provider's namespace
-- Keys are **automatically injected** into migration pods as needed
+- Only the protected SSH worker receives these keys
 
 #### SSH Secret Names
 
@@ -728,40 +686,15 @@ To find the SSH secrets for your vSphere Provider:
 # List all SSH key secrets in the Provider namespace
 oc get secrets -l app.kubernetes.io/component=ssh-keys -n openshift-mtv
 
-# View a specific private key secret (replace with your actual secret name)
-oc get secret offload-ssh-keys-vcenter-example-private -o yaml -n openshift-mtv
-
-# View a specific public key secret (replace with your actual secret name)
-oc get secret offload-ssh-keys-vcenter-example-public -o yaml -n openshift-mtv
+# Check ownership without printing key material
+oc get secret offload-ssh-keys-vcenter-example-private -n openshift-mtv \
+  -o jsonpath='{.metadata.ownerReferences}'
 ```
 
-#### Optional: Customizing SSH Keys
-
-If you need to replace the auto-generated keys with your own:
-
-```bash
-# Generate your own key pair (if needed)
-ssh-keygen -t rsa -b 4096 -f custom_esxi_key -N ""
-
-# Replace the private key secret (use your actual secret name)
-oc create secret generic offload-ssh-keys-vcenter-example-private \
-  --from-file=private-key=custom_esxi_key \
-  --dry-run=client -o yaml | oc replace -f - -n openshift-mtv
-
-# Replace the public key secret (use your actual secret name)
-oc create secret generic offload-ssh-keys-vcenter-example-public \
-  --from-file=public-key=custom_esxi_key.pub \
-  --dry-run=client -o yaml | oc replace -f - -n openshift-mtv
-```
-
-#### SSH Timeout Configuration
-
-You can configure the SSH timeout by adding it to your Provider secret (the main storage credentials secret):
-
-```bash
-# Add SSH timeout to existing Provider secret
-oc patch secret vsphere-credentials -p '{"data":{"SSH_TIMEOUT_SECONDS":"'$(echo -n "60" | base64)'"}}' -n openshift-mtv
-```
+Both keys must have the enrolled Provider as their controller owner with the
+current UID. Rotate the pair through a trusted administrator and retain that
+owner. Only approved worker settings are projected. Adding arbitrary environment
+variables to Provider Secrets no longer configures a worker.
 
 #### ESXi Host Requirements
 
@@ -836,34 +769,11 @@ cat restricted_key.pub | ssh root@esxi-host-ip \
   'cat >> /etc/ssh/keys-root/authorized_keys'
 ```
 
-**Step 4: Verify Installation**
+**Step 4. Verify installation**
 
-Test the SSH key installation:
-
-```bash
-# Test SSH connection using the private key
-# Extract private key from secret first
-oc get secret offload-ssh-keys-vcenter-example-private \
-  -o jsonpath='{.data.private-key}' -n openshift-mtv | base64 -d > esxi_private_key
-
-# Set proper permissions
-chmod 600 esxi_private_key
-
-# Test connection
-ssh -i esxi_private_key root@esxi-host-ip
-
-# If successful, you should be connected with restricted commands
-# Try a test command (should be restricted to the secure script)
-```
-
-**Step 5: Cleanup Local Files**
-
-After installation, clean up the key files:
-
-```bash
-# Remove local key files for security
-rm -f esxi_public_key.pub restricted_key.pub esxi_private_key
-```
+Check Provider and Host readiness and confirm the protected worker can use
+the authorized key during certification. Keep the private key in the
+protected namespace. Remove the temporary public key files after setup.
 
 **Important Notes**
 
@@ -918,10 +828,9 @@ Use the helper script `vmkfstools-wrapper/tweak-esxi-mem.sh` to increase the mem
    ```
 
 *Note: This adjusts the runtime configuration via `vsish` to avoid requiring a reboot, but the change will revert upon the next ESXi reboot.*
-- Sometimes remote ESXi execution can fail with SOAP error with no apparent root cause message
-  Since VSphere is invoking some SOAP/Rest endpoints on the ESXi, those can fail because of
-  standard error reasons and vanish after the next try. If the popoulator fails the migration
-  can be restarted. We may want to restart/retry that populator or restart the migration.
+- After an ambiguous SOAP or REST failure, follow the
+  [disk recovery procedure](../../docs/protected-vsphere-offload.md#diagnose-pause-or-roll-back)
+  before any retry.
 
 - VIB issues
   If the vib is installed but the /etc/init.d/hostd did not restart then the vmkfstools namespace in esxcli is either not updated or doesn't exist. If it doesn't exist, it means that is the first time usage, probably right after the first use.
@@ -981,15 +890,13 @@ Use the helper script `vmkfstools-wrapper/tweak-esxi-mem.sh` to increase the mem
   1. **SSH service disabled**: Manually enable SSH on the ESXi host using the commands in section 6
   2. **SSH keys not deployed**: Follow the manual instructions provided in the pod logs
   3. **Network connectivity**: Verify ESXi management network is accessible from migration pods
-  4. **Timeout issues**: Increase `SSH_TIMEOUT_SECONDS` in the Provider secret (default: 30)
+  4. Check connectivity from the protected installation namespace.
   
   **Verification steps**:
   ```bash
   # Check if SSH service is running on ESXi
   vim-cmd hostsvc/get_ssh_status
   
-  # Manually test SSH connectivity from a migration pod
-  ssh -i /path/to/private_key root@esxi-host-ip
   ```
 
 - **Error**: `failed to start vmkfstools clone` or `task execution failed`
@@ -1009,7 +916,7 @@ Use the helper script `vmkfstools-wrapper/tweak-esxi-mem.sh` to increase the mem
 - **Error**: `SSH connection timeout` or `context deadline exceeded`
   
   **Solutions**:
-  1. Increase `SSH_TIMEOUT_SECONDS` in the Provider secret
+  1. Check network policy for the protected worker
   2. Check network latency between migration pods and ESXi hosts
   3. Verify ESXi host is not overloaded
   4. Consider using dedicated migration network

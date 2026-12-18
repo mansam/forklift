@@ -19,6 +19,22 @@ rules:
     verbs:
       - get
   - apiGroups:
+      - admissionregistration.k8s.io
+    resources:
+      - mutatingwebhookconfigurations
+    resourceNames:
+      - forklift-api-offload
+    verbs:
+      - get
+  - apiGroups:
+      - ""
+    resources:
+      - serviceaccounts
+    resourceNames:
+      - forklift-populator
+    verbs:
+      - get
+  - apiGroups:
       - forklift.konveyor.io
     resources:
       - '*'

@@ -53,7 +53,7 @@ func subjects(c client.Reader, p *api.Plan, m *api.Migration) (users []authn.Use
 		return nil, liberr.New("missing offload references")
 	}
 	c = LiveReader(c)
-	err = RequireReady(c)
+	_, err = checkRelease(c, p.Spec.TargetNamespace)
 	if err != nil {
 		return
 	}

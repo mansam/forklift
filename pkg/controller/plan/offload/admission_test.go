@@ -9,6 +9,7 @@ import (
 	. "github.com/onsi/gomega"
 	admission "k8s.io/api/admission/v1beta1"
 	reg "k8s.io/api/admissionregistration/v1"
+	apps "k8s.io/api/apps/v1"
 	authn "k8s.io/api/authentication/v1"
 	authz "k8s.io/api/authorization/v1"
 	core "k8s.io/api/core/v1"
@@ -64,6 +65,7 @@ var _ = Describe("offload authorization", func() {
 		Expect(core.AddToScheme(scheme)).To(Succeed())
 		Expect(authz.AddToScheme(scheme)).To(Succeed())
 		Expect(reg.AddToScheme(scheme)).To(Succeed())
+		Expect(apps.AddToScheme(scheme)).To(Succeed())
 		source = &api.Provider{ObjectMeta: metadata("protected", "source"), Spec: api.ProviderSpec{Type: ptr.To(api.VSphere), Secret: core.ObjectReference{Namespace: "protected", Name: "vcenter"}}}
 		destination = &api.Provider{ObjectMeta: metadata("protected", "host"), Spec: api.ProviderSpec{Type: ptr.To(api.OpenShift)}}
 		storage = &api.StorageMap{ObjectMeta: metadata("maps", "shared")}
@@ -218,6 +220,14 @@ var _ = Describe("offload authorization", func() {
 	}, Entry("source provider", "get providers protected/source"), Entry("destination provider", "get providers protected/host"),
 		Entry("storage map", "get storagemaps maps/shared"), Entry("network map", "get networkmaps maps/net"),
 		Entry("target VM", "create virtualmachines target/"), Entry("Plan", "get plans plans/copy"))
+	It("rejects staging in the protected Lease namespace even after user approval", func() {
+		plan.Spec.TargetNamespace = "custom-locks"
+		Expect(testutil.Approve(c, storage, "admin")).To(Succeed())
+		Expect(testutil.Approve(c, plan, "tenant")).To(Succeed())
+		plan.Provider.Source, plan.Provider.Destination = source, destination
+		plan.Map.Storage, plan.Map.Network = storage, network
+		Expect(offload.Validate(c, plan, nil)).To(HaveOccurred())
+	})
 	Context("when a CSI-only migration is queued", func() {
 		BeforeEach(func() {
 			Expect(testutil.Approve(c, storage, "admin")).To(Succeed())
@@ -228,6 +238,49 @@ var _ = Describe("offload authorization", func() {
 			plan.Map.Storage = storage
 			plan.Map.Network = network
 			Expect(offload.Validate(c, plan, migration)).To(Succeed())
+		})
+		It("pauses when the dedicated worker account is replaced", func() {
+			old := &core.ServiceAccount{ObjectMeta: metadata("protected", "forklift-populator"), AutomountServiceAccountToken: ptr.To(false)}
+			Expect(c.Delete(context.TODO(), old)).To(Succeed())
+			Expect(c.Create(context.TODO(), old)).To(Succeed())
+			Expect(offload.Validate(c, plan, migration)).To(HaveOccurred())
+		})
+		It("requires a verified release even for a queued CSI-only import", func() {
+			old := &core.ConfigMap{ObjectMeta: metadata("protected", "forklift-offload-release"), Data: map[string]string{"enabled": "true"}}
+			Expect(c.Delete(context.TODO(), old)).To(Succeed())
+			Expect(c.Create(context.TODO(), old)).To(Succeed())
+			Expect(offload.Validate(c, plan, migration)).To(HaveOccurred())
+		})
+		DescribeTable("blocks a mixed or unfinished rollout", func(name string, change func(*apps.Deployment)) {
+			d := &apps.Deployment{}
+			Expect(c.Get(context.TODO(), client.ObjectKey{Namespace: "protected", Name: name}, d)).To(Succeed())
+			change(d)
+			Expect(c.Update(context.TODO(), d)).To(Succeed())
+			Expect(offload.Validate(c, plan, migration)).To(HaveOccurred())
+		},
+			Entry("Plan controller", "forklift-controller", func(d *apps.Deployment) { d.Spec.Template.Spec.Containers[0].Image = "fixture.invalid/old:v1" }),
+			Entry("admission API", "forklift-api", func(d *apps.Deployment) { d.Generation++ }),
+			Entry("worker", "forklift-populator-controller", func(d *apps.Deployment) { d.Spec.Template.Spec.Containers[0].Env[1].Value = "other-worker" }),
+			Entry("populator rollout", "forklift-populator-controller", func(d *apps.Deployment) { d.Spec.Replicas = ptr.To(int32(2)) }),
+		)
+		DescribeTable("rejects an admission Service that no longer routes to the installed API", func(change func(*core.Service)) {
+			svc := &core.Service{}
+			Expect(c.Get(context.TODO(), client.ObjectKey{Namespace: "protected", Name: "forklift-api"}, svc)).To(Succeed())
+			change(svc)
+			Expect(c.Update(context.TODO(), svc)).To(Succeed())
+			Expect(offload.Validate(c, plan, migration)).To(HaveOccurred())
+		},
+			Entry("only selects by app", func(svc *core.Service) { delete(svc.Spec.Selector, "service") }),
+			Entry("different target port", func(svc *core.Service) { svc.Spec.Ports[0].TargetPort.IntVal = 9999 }),
+		)
+		It("requires the attested mutator on every readiness check", func() {
+			cfg := &reg.MutatingWebhookConfiguration{}
+			Expect(c.Get(context.TODO(), client.ObjectKey{Name: "forklift-api-offload"}, cfg)).To(Succeed())
+			cfg.Webhooks[0].Rules[0].Resources = []string{"plans"}
+			Expect(c.Update(context.TODO(), cfg)).To(Succeed())
+			Expect(offload.Validate(c, plan, migration)).To(HaveOccurred())
+			Expect(c.Delete(context.TODO(), cfg)).To(Succeed())
+			Expect(offload.Validate(c, plan, migration)).To(HaveOccurred())
 		})
 		It("fails closed when admission is missing or weakened", func() {
 			cfg := &reg.ValidatingWebhookConfiguration{}

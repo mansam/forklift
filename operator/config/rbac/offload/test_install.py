@@ -35,6 +35,12 @@ class Installation(unittest.TestCase):
                     self.assertIn({"apiGroups": ["admissionregistration.k8s.io"],
                                    "resources": ["validatingwebhookconfigurations"],
                                    "resourceNames": ["forklift-api-offload"], "verbs": ["get"]}, rules)
+                for rules in (plan, populator):
+                    self.assertIn({"apiGroups": ["admissionregistration.k8s.io"],
+                                   "resources": ["mutatingwebhookconfigurations"],
+                                   "resourceNames": ["forklift-api-offload"], "verbs": ["get"]}, rules)
+                self.assertIn({"apiGroups": [""], "resources": ["serviceaccounts"],
+                               "resourceNames": ["forklift-populator"], "verbs": ["get"]}, populator)
                 self.assertIn({"apiGroups": [""], "resources": ["nodes"], "verbs": ["get"]}, populator)
                 self.assertIn({"apiGroups": ["forklift.konveyor.io"], "resources": ["networkmaps"],
                                "verbs": ["get"]}, api)

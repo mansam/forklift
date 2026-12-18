@@ -119,7 +119,7 @@ var _ = Describe("vSphere work reconciliation", func() {
 		c = machinery.VSphereController{
 			Client:    kube,
 			Sources:   runtimefake.NewClientBuilder().WithScheme(scheme).WithObjects(append(testutil.Install(namespace), source, &api.Plan{ObjectMeta: meta.ObjectMeta{Name: "plan", Namespace: "plans", UID: "plan"}}, &api.Migration{ObjectMeta: meta.ObjectMeta{Name: "migration", Namespace: "plans", UID: "migration"}})...).Build(),
-			Namespace: namespace, Image: "approved-image", LeaseNamespace: "custom-locks", LeaseDuration: "20", MaxInFlight: 1,
+			Namespace: namespace, Image: testutil.WorkerImage, LeaseNamespace: "custom-locks", LeaseDuration: "20", MaxInFlight: 1,
 		}
 	}
 	It("creates the protected prime from work and waits for binding", func() {
@@ -588,7 +588,7 @@ vsphere_xcopy_volume_populator_copy_duration_seconds{owner_uid="target",result="
 		worker := pod.Spec.Containers[0]
 		Expect(*worker.SecurityContext.RunAsUser).To(Equal(int64(107)))
 		Expect(*worker.SecurityContext.AllowPrivilegeEscalation).To(BeFalse())
-		Expect(worker.Image).To(Equal("approved-image"))
+		Expect(worker.Image).To(Equal(testutil.WorkerImage))
 		Expect(worker.VolumeDevices[0].DevicePath).To(Equal("/dev/block"))
 		Expect(worker.Args).To(ContainElements(
 			"--source-vmdk=[ds] vm/$$(GOVMOMI_PASSWORD).vmdk",
@@ -711,6 +711,27 @@ vsphere_xcopy_volume_populator_copy_duration_seconds{owner_uid="target",result="
 		pods, err := kube.CoreV1().Pods(namespace).List(ctx, meta.ListOptions{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pods.Items).To(BeEmpty())
+	})
+	It("leaves an admitted worker gated if its image changed", func() {
+		install()
+		bind()
+		kube.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			pod := a.(k8stesting.CreateAction).GetObject().(*core.Pod)
+			pod.Spec.Containers[0].Image = "test.invalid/worker:other"
+			return false, nil, nil
+		})
+		Expect(c.Reconcile(ctx, cm.Name)).To(HaveOccurred())
+		worker, err := kube.CoreV1().Pods(namespace).Get(ctx, "populate-target", meta.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(worker.Spec.SchedulingGates).To(HaveLen(1))
+	})
+	It("blocks a populator still running with a different worker image", func() {
+		install()
+		c.Image = "fixture.invalid/worker:old"
+		Expect(c.Reconcile(ctx, cm.Name)).To(HaveOccurred())
+		claims, err := kube.CoreV1().PersistentVolumeClaims(namespace).List(ctx, meta.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(claims.Items).To(BeEmpty())
 	})
 	It("keeps protected provisioning paused before cutover", func() {
 		install()
