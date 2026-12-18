@@ -178,6 +178,7 @@ func New(apiURL string, username string,
 	} else {
 		client = &http.Client{}
 	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 	// Set cookie jar to enable session management via auth_cookie
 	jar, err := cookiejar.New(&cookiejar.Options{PublicSuffixList: nil})

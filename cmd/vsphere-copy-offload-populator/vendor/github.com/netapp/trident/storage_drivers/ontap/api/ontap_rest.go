@@ -138,6 +138,7 @@ func NewRestClient(ctx context.Context, config ClientConfig, SVM, driverName str
 		Transport: result.tr,
 		Timeout:   time.Duration(60 * time.Second),
 	}
+	result.httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 	formats := strfmt.Default
 

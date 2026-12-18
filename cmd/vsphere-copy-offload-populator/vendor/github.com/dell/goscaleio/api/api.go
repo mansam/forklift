@@ -168,6 +168,7 @@ func New(
 		http: &http.Client{},
 		host: host,
 	}
+	c.http.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 	if opts.Timeout != 0 {
 		c.http.Timeout = opts.Timeout
