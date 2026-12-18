@@ -2117,3 +2117,20 @@ type fakeDomainXMLBuilder struct {
 func (f *fakeDomainXMLBuilder) DomainXML(_ ref.Ref, _ []*v1.PersistentVolumeClaim) (string, error) {
 	return f.xml, nil
 }
+
+var _ = ginkgo.Describe("protected offload cleanup", func() {
+	ginkgo.It("preserves the bound vSphere disk and a local CDI prime with the same suffix", func() {
+		pvc := &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "disk", Namespace: "target", UID: "disk", Labels: map[string]string{"migration": "test", "vmID": "vm"}, Annotations: map[string]string{planbase.AnnDiskSource: "disk"}},
+			Spec:       v1.PersistentVolumeClaimSpec{DataSourceRef: &v1.TypedObjectReference{Kind: v1beta1.VSphereXcopyVolumePopulatorKind}},
+			Status:     v1.PersistentVolumeClaimStatus{Phase: v1.ClaimBound},
+		}
+		prime := &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "prime-disk", Namespace: "target", UID: "cdi"}}
+		kv := createKubeVirt(pvc, prime)
+		kv.Plan.Spec.TargetNamespace = "target"
+		vm := &plan.VMStatus{VM: plan.VM{Ref: ref.Ref{ID: "vm"}}}
+		Expect(kv.DeletePopulatedPVCs(vm)).To(Succeed())
+		Expect(kv.Get(context.TODO(), client.ObjectKeyFromObject(pvc), pvc)).To(Succeed())
+		Expect(kv.Get(context.TODO(), client.ObjectKeyFromObject(prime), prime)).To(Succeed())
+	})
+})

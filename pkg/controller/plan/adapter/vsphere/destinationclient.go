@@ -7,6 +7,7 @@ import (
 	"github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1"
 	"github.com/kubev2v/forklift/pkg/apis/forklift/v1beta1/plan"
 	plancontext "github.com/kubev2v/forklift/pkg/controller/plan/context"
+	"github.com/kubev2v/forklift/pkg/controller/plan/offload"
 	liberr "github.com/kubev2v/forklift/pkg/lib/error"
 	core "k8s.io/api/core/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
@@ -20,6 +21,11 @@ type DestinationClient struct {
 }
 
 func (d *DestinationClient) DeletePopulatorDataSource(vm *plan.VMStatus) error {
+	// Registered disks own their public data sources. Never use tenant
+	// labels to remove them during protected migration cleanup.
+	if offload.Enabled(d.Map.Storage) {
+		return nil
+	}
 	d.Log.Info("Starting DeletePopulatorDataSource", "vm", vm.String())
 
 	populatorCrList, err := d.getPopulatorCrList(vm.ID)

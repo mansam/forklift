@@ -2,6 +2,7 @@ package populator_machinery_test
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	. "github.com/onsi/gomega"
 	core "k8s.io/api/core/v1"
 	storage "k8s.io/api/storage/v1"
+	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -49,7 +51,7 @@ var _ = Describe("vSphere work reconciliation", func() {
 		ctx = context.Background()
 		record = work.Record{
 			Version: work.Version, Target: types.NamespacedName{Namespace: "tenant", Name: "disk"}, TargetUID: "target", DataSourceUID: "source",
-			Plan: work.Reference{UID: "plan"}, Migration: work.Reference{UID: "migration"}, StorageMap: work.Reference{UID: "map"},
+			Plan: work.Reference{Namespace: "plans", Name: "plan", UID: "plan"}, Migration: work.Reference{Namespace: "plans", Name: "migration", UID: "migration"}, StorageMap: work.Reference{UID: "map"},
 			Source: work.Reference{Namespace: "admin", UID: "vsphere"}, Destination: work.Reference{UID: "ocp"},
 			ProviderSecret: types.NamespacedName{Namespace: "admin", Name: "login"}, ArraySecret: types.NamespacedName{Namespace: "admin", Name: "array"},
 			Spec: api.VSphereXcopyVolumePopulatorSpec{
@@ -104,7 +106,10 @@ var _ = Describe("vSphere work reconciliation", func() {
 		pool := &core.Namespace{ObjectMeta: meta.ObjectMeta{Name: "custom-locks", Labels: map[string]string{"forklift.konveyor.io/rescan-for": namespace}}}
 		kube = fake.NewSimpleClientset(target, sc, cm, disk, pool)
 		kube.PrependReactor("create", "persistentvolumeclaims", func(a k8stesting.Action) (bool, runtime.Object, error) {
-			a.(k8stesting.CreateAction).GetObject().(*core.PersistentVolumeClaim).UID = "prime"
+			claim := a.(k8stesting.CreateAction).GetObject().(*core.PersistentVolumeClaim)
+			if claim.UID == "" {
+				claim.UID = "prime"
+			}
 			return false, nil, nil
 		})
 		kube.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
@@ -113,7 +118,7 @@ var _ = Describe("vSphere work reconciliation", func() {
 		})
 		c = machinery.VSphereController{
 			Client:    kube,
-			Sources:   runtimefake.NewClientBuilder().WithScheme(scheme).WithObjects(append(testutil.Install(namespace), source)...).Build(),
+			Sources:   runtimefake.NewClientBuilder().WithScheme(scheme).WithObjects(append(testutil.Install(namespace), source, &api.Plan{ObjectMeta: meta.ObjectMeta{Name: "plan", Namespace: "plans", UID: "plan"}}, &api.Migration{ObjectMeta: meta.ObjectMeta{Name: "migration", Namespace: "plans", UID: "migration"}})...).Build(),
 			Namespace: namespace, Image: "approved-image", LeaseNamespace: "custom-locks", LeaseDuration: "20", MaxInFlight: 1,
 		}
 	}
@@ -158,7 +163,7 @@ var _ = Describe("vSphere work reconciliation", func() {
 		_, err = claims.Update(ctx, prime, meta.UpdateOptions{})
 		Expect(err).NotTo(HaveOccurred())
 		_, err = kube.CoreV1().PersistentVolumes().Create(ctx, &core.PersistentVolume{
-			ObjectMeta: meta.ObjectMeta{Name: "disk-pv", UID: "volume"},
+			ObjectMeta: meta.ObjectMeta{Name: "disk-pv", UID: "volume", ResourceVersion: "11"},
 			Spec: core.PersistentVolumeSpec{StorageClassName: "fast", VolumeMode: prime.Spec.VolumeMode,
 				ClaimRef:               &core.ObjectReference{Namespace: namespace, Name: prime.Name, UID: "prime"},
 				PersistentVolumeSource: core.PersistentVolumeSource{CSI: &core.CSIPersistentVolumeSource{Driver: "driver.example.org", VolumeHandle: "verified-handle"}},
@@ -171,6 +176,397 @@ var _ = Describe("vSphere work reconciliation", func() {
 		Expect(c.Reconcile(ctx, cm.Name)).To(Succeed())
 		bindPrime()
 	}
+	liveWork := func() *core.ConfigMap {
+		live, err := kube.CoreV1().ConfigMaps(namespace).Get(ctx, cm.Name, meta.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		return live
+	}
+	finishWorker := func(phase core.PodPhase) {
+		pods := kube.CoreV1().Pods(namespace)
+		pod, err := pods.Get(ctx, "populate-target", meta.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		pod.Status.Phase = phase
+		_, err = pods.UpdateStatus(ctx, pod, meta.UpdateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+	}
+	pv := func() *core.PersistentVolume {
+		volume, err := kube.CoreV1().PersistentVolumes().Get(ctx, "disk-pv", meta.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		return volume
+	}
+	reconcile := func() {
+		Expect(c.Reconcile(ctx, cm.Name)).To(Succeed())
+	}
+	It("hands off once after recording success and waits for binding and prime release before cleanup", func() {
+		install()
+		bind()
+		reconcile()
+		finishWorker(core.PodSucceeded)
+		reconcile()
+		Expect(liveWork().Annotations).To(HaveKeyWithValue("forklift.konveyor.io/offload-copy-result", "Succeeded"))
+		// Losing the terminal pod now cannot cause a second array operation.
+		Expect(kube.CoreV1().Pods(namespace).Delete(ctx, "populate-target", meta.DeleteOptions{})).To(Succeed())
+		c.Paused = true
+		reconcile()
+		Expect(pv().Spec.ClaimRef).To(Equal(&core.ObjectReference{Namespace: "tenant", Name: "disk", UID: "target"}))
+		reconcile()
+		claims := kube.CoreV1().PersistentVolumeClaims(namespace)
+		prime, err := claims.Get(ctx, "prime-target", meta.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		target.Spec.VolumeName = "disk-pv"
+		target.Status.Phase = core.ClaimBound
+		target.Annotations["cdi.kubevirt.io/storage.checkpoint.current"] = "checkpoint"
+		_, err = kube.CoreV1().PersistentVolumeClaims("tenant").Update(ctx, target, meta.UpdateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		reconcile()
+		Expect(liveWork().Annotations).NotTo(HaveKey("forklift.konveyor.io/offload-result"))
+		prime.Status.Phase = core.ClaimLost
+		_, err = claims.UpdateStatus(ctx, prime, meta.UpdateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		for range 4 {
+			reconcile()
+		}
+		Expect(liveWork().Annotations).To(HaveKeyWithValue("forklift.konveyor.io/offload-result", "Succeeded"))
+		list, err := claims.List(ctx, meta.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(list.Items).To(BeEmpty())
+		secrets, err := kube.CoreV1().Secrets(namespace).List(ctx, meta.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(secrets.Items).To(BeEmpty())
+		live, err := kube.CoreV1().PersistentVolumeClaims("tenant").Get(ctx, target.Name, meta.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(live.Annotations).To(HaveKeyWithValue("cdi.kubevirt.io/storage.checkpoint.current", "checkpoint"))
+		Expect(pv().Spec.ClaimRef.UID).To(Equal(target.UID))
+	})
+	It("never schedules a worker canceled during creation and cleans only that disk while paused", func() {
+		install()
+		bind()
+		other := disk.DeepCopy()
+		other.Name = "offload-credentials-other"
+		other.UID = "other-secret"
+		other.OwnerReferences[0].UID = "other-job"
+		_, err := kube.CoreV1().Secrets(namespace).Create(ctx, other, meta.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		kube.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			pod := a.(k8stesting.CreateAction).GetObject().(*core.Pod)
+			Expect(pod.Spec.SchedulingGates).NotTo(BeEmpty())
+			resource := core.SchemeGroupVersion.WithResource("configmaps")
+			obj, err := kube.Tracker().Get(resource, namespace, cm.Name)
+			Expect(err).NotTo(HaveOccurred())
+			live := obj.(*core.ConfigMap)
+			live.Annotations["forklift.konveyor.io/offload-cancel"] = "true"
+			live.ResourceVersion = "2"
+			Expect(kube.Tracker().Update(resource, live, namespace)).To(Succeed())
+			return false, nil, nil
+		})
+		Expect(c.Reconcile(ctx, cm.Name)).To(HaveOccurred())
+		pod, err := kube.CoreV1().Pods(namespace).Get(ctx, "populate-target", meta.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pod.Spec.SchedulingGates).NotTo(BeEmpty())
+		c.Paused = true
+		for range 7 {
+			reconcile()
+		}
+		Expect(liveWork().Annotations).To(HaveKeyWithValue("forklift.konveyor.io/offload-cleaned", "true"))
+		pods, err := kube.CoreV1().Pods(namespace).List(ctx, meta.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pods.Items).To(BeEmpty())
+		secrets, err := kube.CoreV1().Secrets(namespace).List(ctx, meta.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(secrets.Items).To(HaveLen(1))
+		Expect(secrets.Items[0].UID).To(Equal(other.UID))
+		Expect(pv().Spec.ClaimRef.UID).To(Equal(types.UID("prime")))
+	})
+	DescribeTable("reports recovery without replay or handing a different claim the copy", func(mode string) {
+		install()
+		bind()
+		reconcile()
+		if mode == "loss" {
+			Expect(kube.CoreV1().Pods(namespace).Delete(ctx, "populate-target", meta.DeleteOptions{})).To(Succeed())
+		} else {
+			finishWorker(core.PodSucceeded)
+			reconcile()
+			switch mode {
+			case "replacement":
+				claims := kube.CoreV1().PersistentVolumeClaims("tenant")
+				Expect(claims.Delete(ctx, target.Name, meta.DeleteOptions{})).To(Succeed())
+				target.UID = "replacement"
+				_, err := claims.Create(ctx, target, meta.CreateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+			case "prime":
+				claims := kube.CoreV1().PersistentVolumeClaims(namespace)
+				prime, err := claims.Get(ctx, "prime-target", meta.GetOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(claims.Delete(ctx, prime.Name, meta.DeleteOptions{})).To(Succeed())
+				prime.UID = "replaced-prime"
+				prime.ResourceVersion = ""
+				_, err = claims.Create(ctx, prime, meta.CreateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+			case "conflict":
+				volume := pv()
+				volume.Spec.ClaimRef = &core.ObjectReference{Namespace: "tenant", Name: "disk", UID: "other"}
+				_, err := kube.CoreV1().PersistentVolumes().Update(ctx, volume, meta.UpdateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+			case "source":
+				Expect(c.Sources.Delete(ctx, source)).To(Succeed())
+			}
+		}
+		before := pv().Spec.ClaimRef
+		Expect(c.Reconcile(ctx, cm.Name)).To(HaveOccurred())
+		for range 5 {
+			_ = c.Reconcile(ctx, cm.Name)
+		}
+		Expect(liveWork().Annotations).To(HaveKeyWithValue("forklift.konveyor.io/offload-result", "RecoveryRequired"))
+		Expect(pv().Spec.ClaimRef).To(Equal(before))
+		secrets, err := kube.CoreV1().Secrets(namespace).List(ctx, meta.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(secrets.Items).To(BeEmpty())
+		pods, err := kube.CoreV1().Pods(namespace).List(ctx, meta.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pods.Items).To(BeEmpty())
+		_, err = kube.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, "prime-target", meta.GetOptions{})
+		if mode == "loss" || mode == "conflict" || mode == "prime" {
+			Expect(err).NotTo(HaveOccurred())
+		} else {
+			Expect(err).To(HaveOccurred())
+		}
+	},
+		Entry("unknown worker outcome", "loss"),
+		Entry("same name target replacement", "replacement"),
+		Entry("conflicting binding", "conflict"),
+		Entry("prime replacement", "prime"),
+		Entry("data source deletion after copy", "source"),
+	)
+	DescribeTable("recovers owner cleanup from a protected relist with dispatch paused", func(event string) {
+		install()
+		bind()
+		reconcile()
+		c.Paused = true
+		cms := kube.CoreV1().ConfigMaps(namespace)
+		switch event {
+		case "archive":
+			plan := &api.Plan{}
+			Expect(c.Sources.Get(ctx, types.NamespacedName{Namespace: "plans", Name: "plan"}, plan)).To(Succeed())
+			plan.Spec.Archived = true
+			Expect(c.Sources.Update(ctx, plan)).To(Succeed())
+		case "delete":
+			Expect(c.Sources.Delete(ctx, &api.Migration{ObjectMeta: meta.ObjectMeta{Namespace: "plans", Name: "migration"}})).To(Succeed())
+		case "namespace":
+			Expect(kube.CoreV1().PersistentVolumeClaims("tenant").Delete(ctx, "disk", meta.DeleteOptions{})).To(Succeed())
+			Expect(c.Sources.Delete(ctx, source)).To(Succeed())
+		case "work":
+			live := liveWork()
+			now := meta.Now()
+			live.DeletionTimestamp = &now
+			_, err := cms.Update(ctx, live, meta.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+		}
+		for range 10 {
+			_ = c.Reconcile(ctx, cm.Name)
+		}
+		pods, err := kube.CoreV1().Pods(namespace).List(ctx, meta.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pods.Items).To(BeEmpty())
+		secrets, err := kube.CoreV1().Secrets(namespace).List(ctx, meta.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(secrets.Items).To(BeEmpty())
+		claims, err := kube.CoreV1().PersistentVolumeClaims(namespace).List(ctx, meta.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(claims.Items).To(BeEmpty())
+		if event == "namespace" {
+			Expect(liveWork().Annotations).To(HaveKeyWithValue("forklift.konveyor.io/offload-cleaned", "true"))
+		} else {
+			list, err := cms.List(ctx, meta.ListOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			for _, item := range list.Items {
+				Expect(item.Finalizers).NotTo(ContainElement(work.Finalizer))
+			}
+		}
+	}, Entry("archived Plan", "archive"), Entry("Migration removed", "delete"), Entry("target namespace gone", "namespace"), Entry("work deletion requested", "work"))
+	It("reports bounded worker progress and failure without accepting public success or exposing error text", func() {
+		source.Status.Result = "success"
+		source.Status.Progress = "100"
+		install()
+		bind()
+		reconcile()
+		pods := kube.CoreV1().Pods(namespace)
+		pod, err := pods.Get(ctx, "populate-target", meta.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pod.Spec.SchedulingGates).To(BeEmpty())
+		pod.Status = core.PodStatus{Phase: core.PodRunning, PodIP: "192.0.2.42", Message: "synthetic-private"}
+		_, err = pods.UpdateStatus(ctx, pod, meta.UpdateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		c.MetricsClient = &http.Client{Transport: workerTransport(func(req *http.Request) (*http.Response, error) {
+			body := `vsphere_xcopy_volume_populator_progress{owner_uid="other"} 100
+vsphere_xcopy_volume_populator_progress{owner_uid="target"} 45
+vsphere_xcopy_volume_populator_vib_version{owner_uid="target",version="0.3.3"} 1
+vsphere_xcopy_volume_populator_vib_version{owner_uid="target",version="synthetic-private"} 1
+vsphere_xcopy_volume_populator_copy_duration_seconds{owner_uid="target",result="success",storage_protocol="synthetic-private"} 12
+`
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}
+		reconcile()
+		public := &api.VSphereXcopyVolumePopulator{}
+		Expect(c.Sources.Get(ctx, record.Target, public)).To(Succeed())
+		Expect(public.Status.Progress).To(Equal("45"))
+		Expect(public.Status.Result).To(BeEmpty())
+		Expect(public.Status.StorageProtocol).To(BeEmpty())
+		Expect(public.Status.VibVersion).To(Equal("0.3.3"))
+		Expect(pv().Spec.ClaimRef.UID).To(Equal(types.UID("prime")))
+		finishWorker(core.PodFailed)
+		for range 6 {
+			reconcile()
+		}
+		Expect(liveWork().Annotations).To(HaveKeyWithValue("forklift.konveyor.io/offload-result", "Failed"))
+		Expect(c.Sources.Get(ctx, record.Target, public)).To(Succeed())
+		Expect(public.Status.Result).To(Equal("failure"))
+		Expect(public.Status.Progress).To(Equal("45"))
+		Expect(pv().Spec.ClaimRef.UID).To(Equal(types.UID("prime")))
+	})
+	It("retains terminal diagnostics only until the deadline and removes their disk credential", func() {
+		install()
+		live := liveWork()
+		live.Annotations = map[string]string{"forklift.konveyor.io/offload-retain": "true"}
+		cms := kube.CoreV1().ConfigMaps(namespace)
+		_, err := cms.Update(ctx, live, meta.UpdateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		bind()
+		reconcile()
+		finishWorker(core.PodFailed)
+		for range 6 {
+			reconcile()
+		}
+		pods := kube.CoreV1().Pods(namespace)
+		retained, err := pods.Get(ctx, "populate-target", meta.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(retained.Status.Phase).To(Equal(core.PodFailed))
+		secrets, err := kube.CoreV1().Secrets(namespace).List(ctx, meta.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(secrets.Items).To(BeEmpty())
+		live = liveWork()
+		Expect(live.Annotations).To(HaveKeyWithValue("forklift.konveyor.io/offload-cleaned", "true"))
+		Expect(live.Annotations).To(HaveKey("forklift.konveyor.io/offload-retain-until"))
+		live.Annotations["forklift.konveyor.io/offload-retain-until"] = "2020-01-01T00:00:00Z"
+		_, err = cms.Update(ctx, live, meta.UpdateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		reconcile()
+		list, err := pods.List(ctx, meta.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(list.Items).To(BeEmpty())
+	})
+	It("retires a partially registered disk only when the Migration has ended", func() {
+		install()
+		record.TargetUID = ""
+		record.DataSourceUID = ""
+		data, err := json.Marshal(record)
+		Expect(err).NotTo(HaveOccurred())
+		key := "offload-disk-" + "f0794da8e6e5845c61ff20e99bc57f0d"
+		maps := kube.CoreV1().ConfigMaps(namespace)
+		assoc := &core.ConfigMap{ObjectMeta: meta.ObjectMeta{Name: key, Namespace: namespace, UID: "partial"}, Data: map[string]string{"disk": string(data)}}
+		_, err = maps.Create(ctx, assoc, meta.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		c.Paused = true
+		Expect(c.Reconcile(ctx, key)).To(Succeed())
+		_, err = maps.Get(ctx, key, meta.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(c.Sources.Delete(ctx, &api.Migration{ObjectMeta: meta.ObjectMeta{Namespace: "plans", Name: "migration"}})).To(Succeed())
+		Expect(c.Reconcile(ctx, key)).To(Succeed())
+		_, err = maps.Get(ctx, key, meta.GetOptions{})
+		Expect(err).To(HaveOccurred())
+	})
+	It("waits for the original target binding on cancellation after the PV switch", func() {
+		install()
+		bind()
+		reconcile()
+		finishWorker(core.PodSucceeded)
+		reconcile()
+		reconcile()
+		Expect(pv().Spec.ClaimRef.UID).To(Equal(target.UID))
+		live := liveWork()
+		live.Annotations[work.AnnCancel] = "true"
+		_, err := kube.CoreV1().ConfigMaps(namespace).Update(ctx, live, meta.UpdateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		claims := kube.CoreV1().PersistentVolumeClaims(namespace)
+		prime, err := claims.Get(ctx, "prime-target", meta.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		prime.Status.Phase = core.ClaimLost
+		_, err = claims.UpdateStatus(ctx, prime, meta.UpdateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		for range 4 {
+			reconcile()
+		}
+		Expect(liveWork().Annotations).NotTo(HaveKey(work.AnnCleaned))
+		target.Spec.VolumeName = "disk-pv"
+		target.Status.Phase = core.ClaimBound
+		_, err = kube.CoreV1().PersistentVolumeClaims("tenant").Update(ctx, target, meta.UpdateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		for range 4 {
+			reconcile()
+		}
+		Expect(liveWork().Annotations).To(HaveKeyWithValue(work.AnnCleaned, "true"))
+		Expect(pv().Spec.ClaimRef.UID).To(Equal(target.UID))
+	})
+	It("requires recovery and releases a lost prime if target deletion reclaimed the volume", func() {
+		install()
+		bind()
+		reconcile()
+		finishWorker(core.PodSucceeded)
+		reconcile()
+		reconcile()
+		Expect(pv().Spec.ClaimRef.UID).To(Equal(target.UID))
+		Expect(kube.CoreV1().PersistentVolumeClaims("tenant").Delete(ctx, "disk", meta.DeleteOptions{})).To(Succeed())
+		Expect(kube.CoreV1().PersistentVolumes().Delete(ctx, "disk-pv", meta.DeleteOptions{})).To(Succeed())
+		Expect(c.Reconcile(ctx, cm.Name)).To(HaveOccurred())
+		Expect(liveWork().Annotations).To(HaveKeyWithValue(work.AnnResult, work.Recovery))
+		claims := kube.CoreV1().PersistentVolumeClaims(namespace)
+		prime, err := claims.Get(ctx, "prime-target", meta.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		prime.Status.Phase = core.ClaimLost
+		_, err = claims.UpdateStatus(ctx, prime, meta.UpdateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		for range 4 {
+			reconcile()
+		}
+		Expect(liveWork().Annotations).To(HaveKeyWithValue(work.AnnCleaned, "true"))
+	})
+	It("revalidates the prime binding after a gate release was interrupted", func() {
+		install()
+		bind()
+		block := true
+		kube.PrependReactor("update", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if block {
+				return true, nil, io.ErrUnexpectedEOF
+			}
+			return false, nil, nil
+		})
+		Expect(c.Reconcile(ctx, cm.Name)).To(HaveOccurred())
+		block = false
+		volume := pv()
+		volume.Spec.ClaimRef.UID = "other"
+		_, err := kube.CoreV1().PersistentVolumes().Update(ctx, volume, meta.UpdateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(c.Reconcile(ctx, cm.Name)).To(HaveOccurred())
+		pod, err := kube.CoreV1().Pods(namespace).Get(ctx, "populate-target", meta.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pod.Spec.SchedulingGates).NotTo(BeEmpty())
+		Expect(liveWork().Annotations).To(HaveKeyWithValue(work.AnnResult, work.Recovery))
+	})
+	It("fails a definitively rejected gated launch without leaving the disk credential or prime", func() {
+		install()
+		bind()
+		kube.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, k8serr.NewForbidden(core.Resource("pods"), "populate-target", io.ErrUnexpectedEOF)
+		})
+		Expect(c.Reconcile(ctx, cm.Name)).To(HaveOccurred())
+		for range 5 {
+			reconcile()
+		}
+		Expect(liveWork().Annotations).To(HaveKeyWithValue(work.AnnResult, work.Failed))
+		Expect(liveWork().Annotations).To(HaveKeyWithValue(work.AnnCleaned, "true"))
+		secrets, err := kube.CoreV1().Secrets(namespace).List(ctx, meta.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(secrets.Items).To(BeEmpty())
+	})
 	It("launches XCOPY on the registered host once with approved inputs and UID 107", func() {
 		install()
 		bind()

@@ -2673,6 +2673,20 @@ var _ = Describe("offload worker credential binding", func() {
 		b.Source.Provider.Spec.Settings = map[string]string{v1beta1.ESXiCloneMethod: v1beta1.ESXiCloneMethodAPI}
 		b.hosts = map[string]*v1beta1.Host{vm.Host: readyHost(&v1beta1.Host{ObjectMeta: meta.ObjectMeta{Name: "esxi"}, Spec: v1beta1.HostSpec{IpAddress: "192.0.2.36"}})}
 	})
+	DescribeTable("never recreates execution credentials on a terminal or canceled retry", func(key, value string) {
+		approveDiskFixture(b)
+		ctx := context.TODO()
+		pvcs, err := b.PopulatorVolumes(ref.Ref{ID: vm.ID}, nil, "")
+		Expect(err).NotTo(HaveOccurred())
+		cm := &core.ConfigMap{}
+		Expect(b.Get(ctx, client.ObjectKey{Namespace: "installation", Name: work.Name(pvcs[0].UID)}, cm)).To(Succeed())
+		cm.Annotations = map[string]string{key: value}
+		Expect(b.Update(ctx, cm)).To(Succeed())
+		disk := &core.Secret{ObjectMeta: meta.ObjectMeta{Namespace: "installation", Name: work.SecretName(pvcs[0].UID)}}
+		Expect(b.Delete(ctx, disk)).To(Succeed())
+		_, _ = b.PopulatorVolumes(ref.Ref{ID: vm.ID}, nil, "")
+		Expect(b.Get(ctx, client.ObjectKeyFromObject(disk), disk)).To(HaveOccurred())
+	}, Entry("success", work.AnnCopyResult, work.Succeeded), Entry("canceled", work.AnnCancel, "true"), Entry("lost worker", work.AnnResult, work.Recovery))
 	It("denies SSH keys owned by a replaced Provider", func() {
 		b.Source.Provider.Spec.Settings[v1beta1.ESXiCloneMethod] = v1beta1.ESXiCloneMethodSSH
 		approveDiskFixture(b)
