@@ -1038,8 +1038,8 @@ Try to set a mgmt interface for the SVM and put that hostname in the STORAGE_HOS
 
 ## Refreshing vendored storage SDKs
 
-Build the worker with the committed `vendor/` tree. After `go mod vendor`,
-restore the `CheckRedirect` policy in Dell `gopowerstore/api.New`,
-Dell `goscaleio/api.New` and Trident `ontap/api.NewRestClient` before each
-client's first request. Run `go test .` in this module to [verify that
+Build the worker with the committed `vendor/` tree. Run `make vendor` in
+this module to refresh dependencies. It runs `go mod vendor` and reapplies
+[the redirect policy](storage-redirect.patch) before PowerStore and
+PowerFlex login and ONTAP discovery. Run `go test .` to [verify that
 credentials stay on the configured array](storage_redirect_test.go).

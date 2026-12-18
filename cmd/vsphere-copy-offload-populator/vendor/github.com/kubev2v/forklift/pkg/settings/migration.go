@@ -179,10 +179,6 @@ type Migration struct {
 	MaxConcurrentReconciles int
 	// MaxParentBackingRetries is the limit of how many retries can happen while getting parent backing of a disk
 	MaxParentBackingRetries int
-	// HostLeaseNamespace is the namespace for host lease objects used in copy offload
-	HostLeaseNamespace string
-	// HostLeaseDurationSeconds is the host lease duration in seconds used in copy offload
-	HostLeaseDurationSeconds string
 	// ServiceAccount is the cluster-wide default ServiceAccount for migration pods
 	ServiceAccount string
 	// PVCNameTemplate is the cluster-wide default PVC name template for non-OCP providers.
@@ -412,9 +408,6 @@ func (r *Migration) Load() (err error) {
 	if err != nil {
 		return liberr.Wrap(err)
 	}
-	// Host lease settings for copy offload
-	r.HostLeaseNamespace = Lookup(HostLeaseNamespace, "openshift-mtv")
-	r.HostLeaseDurationSeconds = Lookup(HostLeaseDurationSeconds, "10")
 	if val, found := os.LookupEnv(MigrationServiceAccount); found {
 		r.ServiceAccount = val
 	}
