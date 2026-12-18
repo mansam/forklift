@@ -1,0 +1,32 @@
+---
+apiVersion: security.openshift.io/v1
+kind: SecurityContextConstraints
+metadata:
+  name: forklift-populator-{{ app_namespace }}
+users:
+  - system:serviceaccount:{{ app_namespace }}:forklift-populator
+allowPrivilegedContainer: false
+allowPrivilegeEscalation: false
+requiredDropCapabilities:
+  - ALL
+runAsUser:
+  type: MustRunAs
+  uid: 107
+fsGroup:
+  type: MustRunAs
+  ranges:
+    - min: 107
+      max: 107
+supplementalGroups:
+  type: MustRunAs
+  ranges:
+    - min: 107
+      max: 107
+seLinuxContext:
+  type: MustRunAs
+seccompProfiles:
+  - runtime/default
+volumes:
+  - persistentVolumeClaim
+  - projected
+  - secret

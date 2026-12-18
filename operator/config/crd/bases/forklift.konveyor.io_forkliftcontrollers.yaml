@@ -186,8 +186,10 @@ spec:
                 minimum: 1
                 type: integer
               controller_host_lease_namespace:
-                default: openshift-mtv
-                description: Namespace for host lease objects.
+                description: Dedicated rescan Lease namespace. Defaults to forklift-<installation
+                  namespace>-leases.
+                maxLength: 63
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                 type: string
               controller_hyperv_refresh_interval:
                 default: 10s

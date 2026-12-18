@@ -11,7 +11,6 @@ import (
 	"net"
 	liburl "net/url"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -41,7 +40,6 @@ import (
 	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/types"
 	core "k8s.io/api/core/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -52,7 +50,6 @@ import (
 	cnv "kubevirt.io/api/core/v1"
 	cdi "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 // BIOS types
@@ -2445,206 +2442,6 @@ func (r *Builder) getNetworkNameTemplate(vm *model.VM) string {
 
 	return ""
 }
-
-func (r *Builder) ensurePopulatorServiceAccount(namespace string) error {
-	r.Log.Info("Ensuring a ServiceAccount for the volume-populator SA")
-	sa := core.ServiceAccount{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "populator",
-			Namespace: namespace,
-		},
-	}
-	err := r.Destination.Create(context.TODO(), &sa, &client.CreateOptions{})
-	if err != nil && !k8serr.IsAlreadyExists(err) {
-		return err
-	}
-	role := rbacv1.Role{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "populator-pvc-reader",
-			Namespace: namespace,
-		},
-		Rules: []rbacv1.PolicyRule{
-			{
-				APIGroups: []string{""},
-				Resources: []string{"persistentvolumeclaims"},
-				Verbs:     []string{"get", "list", "watch"},
-			},
-			{
-				APIGroups: []string{"coordination.k8s.io"},
-				Resources: []string{"leases"},
-				Verbs:     []string{"get", "list", "watch", "create", "update", "patch"},
-			},
-		},
-	}
-	err = r.Destination.Create(context.TODO(), &role, &client.CreateOptions{})
-	if err != nil && !k8serr.IsAlreadyExists(err) {
-		return err
-	}
-
-	// Create the RoleBinding to bind the ServiceAccount to the ClusterRole
-	binding := rbacv1.RoleBinding{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "populator-pvc-reader-binding",
-			Namespace: namespace,
-		},
-		Subjects: []rbacv1.Subject{
-			{
-				Kind:      "ServiceAccount",
-				Name:      "populator",
-				Namespace: namespace,
-			},
-		},
-		RoleRef: rbacv1.RoleRef{
-			Kind:     "Role",
-			Name:     "populator-pvc-reader",
-			APIGroup: "rbac.authorization.k8s.io",
-		},
-	}
-
-	err = r.Destination.Create(context.TODO(), &binding, &client.CreateOptions{})
-	if err != nil && !k8serr.IsAlreadyExists(err) {
-		return err
-	}
-
-	// Create or update Role in openshift-mtv namespace for cross-namespace lease + secret access
-	desiredRules := []rbacv1.PolicyRule{
-		{
-			APIGroups: []string{"coordination.k8s.io"},
-			Resources: []string{"leases"},
-			Verbs:     []string{"get", "list", "watch", "create", "update"},
-		},
-		{
-			APIGroups:     []string{""},
-			Resources:     []string{"secrets"},
-			Verbs:         []string{"get", "update", "patch"},
-			ResourceNames: []string{storageArraySecretName},
-		},
-	}
-	updatedMtvRole := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "populator-lease-reader", Namespace: storageArraySecretNSName}}
-	_, err = controllerutil.CreateOrPatch(
-		context.TODO(),
-		r.Destination.Client,
-		updatedMtvRole, func() error {
-			updatedMtvRole.Rules = desiredRules
-			return nil
-		})
-	if err != nil {
-		return err
-	}
-
-	// Create RoleBinding in openshift-mtv namespace
-	mtvBinding := rbacv1.RoleBinding{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "populator-lease-reader-binding",
-			Namespace: storageArraySecretNSName,
-		},
-		Subjects: []rbacv1.Subject{
-			{
-				Kind:      "ServiceAccount",
-				Name:      "populator",
-				Namespace: namespace,
-			},
-		},
-		RoleRef: rbacv1.RoleRef{
-			Kind:     "Role",
-			Name:     "populator-lease-reader",
-			APIGroup: "rbac.authorization.k8s.io",
-		},
-	}
-
-	updatedMtvBinding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: mtvBinding.Name, Namespace: mtvBinding.Namespace}}
-	_, err = controllerutil.CreateOrPatch(
-		context.TODO(),
-		r.Destination.Client,
-		updatedMtvBinding, func() error {
-			if updatedMtvBinding.CreationTimestamp.IsZero() {
-				updatedMtvBinding.Subjects = mtvBinding.Subjects
-				updatedMtvBinding.RoleRef = mtvBinding.RoleRef
-			} else {
-				if !slices.Contains(updatedMtvBinding.Subjects, mtvBinding.Subjects[0]) {
-					updatedMtvBinding.Subjects = append(updatedMtvBinding.Subjects, mtvBinding.Subjects[0])
-				}
-			}
-			return nil
-		})
-	if err != nil {
-		return err
-	}
-
-	// Pre-create the shared storage-array-secret so populator pods can
-	// cache FlashSystem auth tokens in it via Patch.
-	storageSecret := &core.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      storageArraySecretName,
-			Namespace: storageArraySecretNSName,
-		},
-		Data: map[string][]byte{},
-	}
-	if err := r.Destination.Create(context.TODO(), storageSecret, &client.CreateOptions{}); err != nil && !k8serr.IsAlreadyExists(err) {
-		return err
-	}
-
-	clusterRole := rbacv1.ClusterRole{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "populator-pv-reader",
-		},
-		Rules: []rbacv1.PolicyRule{
-			{
-				APIGroups: []string{""},
-				Resources: []string{"persistentvolumes"},
-				Verbs:     []string{"get"},
-			},
-		},
-	}
-
-	err = r.Destination.Create(context.TODO(), &clusterRole, &client.CreateOptions{})
-	if err != nil && !k8serr.IsAlreadyExists(err) {
-		return err
-	}
-	crBinding := rbacv1.ClusterRoleBinding{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "populator-pv-reader-binding",
-		},
-		Subjects: []rbacv1.Subject{
-			{
-				Kind:      "ServiceAccount",
-				Name:      "populator",
-				Namespace: namespace,
-			},
-		},
-		RoleRef: rbacv1.RoleRef{
-			Kind:     "ClusterRole",
-			Name:     "populator-pv-reader",
-			APIGroup: "rbac.authorization.k8s.io",
-		},
-	}
-
-	deploy := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: crBinding.Name}}
-	_, err = controllerutil.CreateOrPatch(
-		context.TODO(),
-		r.Destination.Client,
-		deploy, func() error {
-			if deploy.CreationTimestamp.IsZero() {
-				deploy.Subjects = crBinding.Subjects
-				deploy.RoleRef = crBinding.RoleRef
-			} else {
-				if !slices.Contains(deploy.Subjects, crBinding.Subjects[0]) {
-					deploy.Subjects = append(deploy.Subjects, crBinding.Subjects[0])
-				}
-			}
-			return nil
-		})
-	if err != nil {
-		return err
-	}
-
-	return nil
-}
-
-const (
-	storageArraySecretName   = "storage-array-secret"
-	storageArraySecretNSName = "openshift-mtv"
-)
 
 func (r *Builder) generatePopulatorSuffix(migrationUID, vmID string, diskKey int32, diskFile string, diskIndex int) string {
 	input := fmt.Sprintf("%s-%s-%d-%s-%d", migrationUID, vmID, diskKey, diskFile, diskIndex)

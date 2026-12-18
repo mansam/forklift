@@ -32,13 +32,11 @@ spec:
             value: "{{ populator_openstack_image_fqin or lookup('env', 'OPENSTACK_POPULATOR_IMAGE') or lookup('env', 'RELATED_IMAGE_OPENSTACK_POPULATOR') }}"
           - name: NUTANIX_NFS_POPULATOR_IMAGE
             value: "{{ populator_nutanix_nfs_image_fqin or lookup('env', 'NUTANIX_NFS_POPULATOR_IMAGE') or lookup('env', 'RELATED_IMAGE_NUTANIX_NFS_POPULATOR') }}"
+          - name: HOST_LEASE_NAMESPACE
+            value: "{{ controller_host_lease_namespace | default('forklift-' ~ app_namespace ~ '-leases') }}"
 {% if feature_copy_offload|bool %}
           - name: VSPHERE_COPY_OFFLOAD_POPULATOR_IMAGE
             value: "{{ populator_vsphere_copy_offload_image_fqin or lookup('env', 'VSPHERE_COPY_OFFLOAD_POPULATOR_IMAGE') or lookup('env', 'RELATED_IMAGE_VSPHERE_COPY_OFFLOAD_POPULATOR') }}"
-{% if controller_host_lease_namespace is defined %}
-          - name: HOST_LEASE_NAMESPACE
-            value: "{{ controller_host_lease_namespace }}"
-{% endif %}
 {% if controller_host_lease_duration_seconds is number %}
           - name: HOST_LEASE_DURATION_SECONDS
             value: "{{ controller_host_lease_duration_seconds }}"

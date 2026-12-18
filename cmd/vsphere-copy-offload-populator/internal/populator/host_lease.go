@@ -21,9 +21,7 @@ import (
 // critical sections exclusively. This is important to prevent heavy
 // operations such as rescans from destabilizing the ESX and the copy process.
 type HostLeaseLocker struct {
-	// the namespace should be constant as we want to lock ESX operations across migration
-	// plans. One option is to hardcode openshift-mtv, the other is to consider
-	// a new secret value or a flag
+	// The controller supplies the same protected pool for every Plan.
 	namespace string
 	clientset kubernetes.Interface
 	// leaseDuration is how long the lease is held (in seconds). Default: 10 seconds
@@ -45,11 +43,7 @@ func NewHostLeaseLocker(clientset kubernetes.Interface) *HostLeaseLocker {
 		retryInterval:        10 * time.Second,
 		renewInterval:        3 * time.Second,
 		maxConcurrentHolders: 2,
-		namespace:            "openshift-mtv",
-	}
-
-	if leaseNs := os.Getenv("HOST_LEASE_NAMESPACE"); leaseNs != "" {
-		h.namespace = leaseNs
+		namespace:            os.Getenv("HOST_LEASE_NAMESPACE"),
 	}
 
 	if durationStr := os.Getenv("HOST_LEASE_DURATION_SECONDS"); durationStr != "" {
@@ -64,8 +58,11 @@ func NewHostLeaseLocker(clientset kubernetes.Interface) *HostLeaseLocker {
 // WithLock acquires a distributed lock for a specific ESXi host using direct Lease API.
 // It blocks until the lock is acquired or the context is canceled.
 // The actual work (the critical section) is performed by the provided `work` function.
-// The lease is automatically renewed while work is running and deleted when complete.
+// The lease is automatically renewed while work is running and expires after completion.
 func (h *HostLeaseLocker) WithLock(ctx context.Context, hostID string, work func(ctx context.Context) error) error {
+	if len(validation.IsDNS1123Label(h.namespace)) != 0 {
+		return errors.New("a valid HOST_LEASE_NAMESPACE is required")
+	}
 	if hostID == "" {
 		return fmt.Errorf("hostID is empty, can't hold a lease without any identity")
 	}

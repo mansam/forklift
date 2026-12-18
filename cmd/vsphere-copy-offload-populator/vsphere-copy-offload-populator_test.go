@@ -214,10 +214,25 @@ var _ = Describe("Populator", func() {
 				storageClient.EXPECT().UnmapTarget(gomock.Any(), gomock.Any()).Return(nil)
 				client, err := kubernetes.NewForConfig(&rest.Config{Host: "https://fixture.invalid", Transport: leaseOnlyTransport{}})
 				Expect(err).NotTo(HaveOccurred())
+				GinkgoT().Setenv("HOST_LEASE_NAMESPACE", "custom-rescans")
 				hostLocker = populator.NewHostLeaseLocker(client)
 			},
 			want: nil,
 		}),
+	)
+
+	DescribeTable("stops before rescan when the lock pool is unavailable", func(pool, want string) {
+		GinkgoT().Setenv("HOST_LEASE_NAMESPACE", pool)
+		client, err := kubernetes.NewForConfig(&rest.Config{Host: "https://fixture.invalid", Transport: leaseOnlyTransport{}})
+		Expect(err).NotTo(HaveOccurred())
+		err = populator.NewHostLeaseLocker(client).WithLock(context.Background(), "host-1", func(context.Context) error {
+			Fail("unexpected rescan")
+			return nil
+		})
+		Expect(err).To(MatchError(ContainSubstring(want)))
+	},
+		Entry("missing installation setting", "", "HOST_LEASE_NAMESPACE"),
+		Entry("unrelated Leases denied", "leader-election", "failed to access lease API"),
 	)
 
 	It("copies an NFS file with no Kubernetes client or API token", func() {
@@ -248,7 +263,7 @@ type leaseOnlyTransport struct{}
 
 func (leaseOnlyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	code, body := http.StatusForbidden, `{"kind":"Status","status":"Failure","reason":"Forbidden","code":403}`
-	if strings.HasPrefix(req.URL.Path, "/apis/coordination.k8s.io/v1/namespaces/") && strings.Contains(req.URL.Path, "/leases") {
+	if strings.HasPrefix(req.URL.Path, "/apis/coordination.k8s.io/v1/namespaces/custom-rescans/leases") {
 		switch req.Method {
 		case http.MethodGet:
 			code, body = http.StatusNotFound, `{"kind":"Status","status":"Failure","reason":"NotFound","code":404}`

@@ -262,6 +262,12 @@
 
   - when: feature_volume_populator|bool
     block:
+    - name: "Setup restricted vSphere worker security context constraints"
+      k8s:
+        state: present
+        definition: "{{ lookup('template', 'populator/worker-scc.yml.j2') }}"
+      when: not k8s_cluster|bool and feature_copy_offload|bool
+
     - name: "Setup populator controller deployment"
       k8s:
         state: "{{ volume_populator_state }}"

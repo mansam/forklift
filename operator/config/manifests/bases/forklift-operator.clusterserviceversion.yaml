@@ -238,7 +238,7 @@ spec:
         path: controller_host_lease_duration_seconds
         x-descriptors:
         - urn:alm:descriptor:com.tectonic.ui:hidden
-      - description: Namespace for host lease objects.
+      - description: Dedicated rescan Lease namespace. Defaults to forklift-<installation namespace>-leases.
         displayName: Controller Host Lease Namespace
         path: controller_host_lease_namespace
         x-descriptors:

@@ -109,8 +109,10 @@ spec:
                 description: 'Host lease duration in seconds (default: 10)'
                 x-kubernetes-int-or-string: true
               controller_host_lease_namespace:
-                description: 'Namespace for host lease objects (default: openshift-mtv)'
-                example: openshift-mtv
+                description: Dedicated rescan Lease namespace. Defaults to forklift-<installation
+                  namespace>-leases.
+                maxLength: 63
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                 type: string
               controller_hyperv_refresh_interval:
                 description: 'HyperV inventory refresh interval as a Go duration (default:
@@ -6822,6 +6824,20 @@ metadata:
   name: forklift-api-role
 rules:
 - apiGroups:
+  - admissionregistration.k8s.io
+  resourceNames:
+  - forklift-api-offload
+  resources:
+  - validatingwebhookconfigurations
+  verbs:
+  - get
+- apiGroups:
+  - forklift.konveyor.io
+  resources:
+  - networkmaps
+  verbs:
+  - get
+- apiGroups:
   - forklift.konveyor.io
   resources:
   - plans
@@ -6863,6 +6879,14 @@ kind: ClusterRole
 metadata:
   name: forklift-controller-role
 rules:
+- apiGroups:
+  - admissionregistration.k8s.io
+  resourceNames:
+  - forklift-api-offload
+  resources:
+  - validatingwebhookconfigurations
+  verbs:
+  - get
 - apiGroups:
   - forklift.konveyor.io
   resources:
@@ -7049,8 +7073,6 @@ rules:
   resources:
   - roles
   - rolebindings
-  - clusterroles
-  - clusterrolebindings
   verbs:
   - get
   - patch
@@ -7233,6 +7255,20 @@ kind: ClusterRole
 metadata:
   name: forklift-populator-controller-role
 rules:
+- apiGroups:
+  - ""
+  resources:
+  - nodes
+  verbs:
+  - get
+- apiGroups:
+  - admissionregistration.k8s.io
+  resourceNames:
+  - forklift-api-offload
+  resources:
+  - validatingwebhookconfigurations
+  verbs:
+  - get
 - apiGroups:
   - forklift.konveyor.io
   resources:

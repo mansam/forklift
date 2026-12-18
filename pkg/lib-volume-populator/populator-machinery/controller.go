@@ -192,6 +192,14 @@ func RunController(masterURL, kubeconfig, imageName, httpEndpoint, metricsPath, 
 		klog.Fatalf("Failed to create client: %v", err)
 	}
 
+	if gk.Kind == api.VSphereXcopyVolumePopulatorKind {
+		err = runVSphere(wait.ContextForChannel(stopCh), cfg, kubeClient, imageName, httpEndpoint, metricsPath, resources, maxInFlight)
+		if err != nil {
+			klog.ErrorS(err, "Stopped vSphere offload reconciliation")
+		}
+		return
+	}
+
 	dynClient, err := dynamic.NewForConfig(cfg)
 	if err != nil {
 		klog.Fatalf("Failed to create dynamic client: %v", err)
@@ -235,9 +243,6 @@ func RunController(masterURL, kubeconfig, imageName, httpEndpoint, metricsPath, 
 		maxInFlight:       maxInFlight,
 	}
 
-	if gk.Kind == api.VSphereXcopyVolumePopulatorKind {
-		c.metrics.initCompletionMetrics()
-	}
 	c.metrics.startListener(httpEndpoint, metricsPath)
 	defer c.metrics.stopListener()
 
@@ -501,6 +506,10 @@ func (c *controller) runWorker() {
 }
 
 func (c *controller) syncPvc(ctx context.Context, key, pvcNamespace, pvcName string) error {
+	// vSphere can only be dispatched by the protected work reconciler.
+	if c.gk.Kind == api.VSphereXcopyVolumePopulatorKind {
+		return nil
+	}
 	var err error
 
 	var pvc *corev1.PersistentVolumeClaim
@@ -692,11 +701,7 @@ func (c *controller) syncPvc(ctx context.Context, key, pvcNamespace, pvcName str
 				},
 				Spec: makePopulatePodSpec(pvcPrimeName, secretName),
 			}
-			if c.gk.Kind == api.VSphereXcopyVolumePopulatorKind {
-				pod.Spec.ServiceAccountName = "populator" // Xcopy always uses its dedicated SA
-				priorityClassName, _, _ := unstructured.NestedString(crInstance.Object, "spec", "priorityClassName")
-				pod.Spec.PriorityClassName = priorityClassName
-			} else if sa, ok := pvc.Annotations[AnnPopulatorServiceAccount]; ok && sa != "" {
+			if sa, ok := pvc.Annotations[AnnPopulatorServiceAccount]; ok && sa != "" {
 				pod.Spec.ServiceAccountName = sa // Other populators use the annotation
 			}
 			pod.Spec.Volumes[0].PersistentVolumeClaim.ClaimName = pvcPrimeName
@@ -818,16 +823,6 @@ func (c *controller) syncPvc(ctx context.Context, key, pvcNamespace, pvcName str
 
 		if corev1.PodSucceeded != pod.Status.Phase {
 			if corev1.PodFailed == pod.Status.Phase {
-				// Skip retry logic for VSphere xcopy populator - let it fail immediately
-				if c.gk.Kind == api.VSphereXcopyVolumePopulatorKind {
-					// Record failure metrics with available labels from the CR.
-					migration, _, _ := unstructured.NestedString(crInstance.Object, "metadata", "labels", "migration")
-					vendor, _, _ := unstructured.NestedString(crInstance.Object, "spec", "storageVendorProduct")
-					c.metrics.recordCompletionFromScrape(pvc.UID, "failure", migration, string(pvc.UID), vendor, "", "", "", 0, 0, 0)
-					c.recorder.Eventf(pvc, corev1.EventTypeWarning, reasonPodFailed, "VSphere xcopy populator failed (no retry): Please check the logs of the populator pod, %s/%s", populatorNamespace, pod.Name)
-					return nil
-				}
-
 				restarts, ok := pvc.Annotations[AnnPopulatorReCreations]
 				if !ok {
 					return c.retryFailedPopulator(ctx, pvc, populatorNamespace, pod.Name, 1)

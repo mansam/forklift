@@ -220,9 +220,6 @@ func (r *VSphereVolumeResolver) ensureFirstConsumer(ctx context.Context, claim *
 		err = liberr.Wrap(err)
 		return
 	}
-	placement := &core.NodeSelector{NodeSelectorTerms: []core.NodeSelectorTerm{{
-		MatchFields: []core.NodeSelectorRequirement{{Key: "metadata.name", Operator: core.NodeSelectorOpIn, Values: []string{node}}},
-	}}}
 	pod = &core.Pod{
 		ObjectMeta: meta.ObjectMeta{
 			Name: name, Namespace: claim.Namespace,
@@ -235,7 +232,7 @@ func (r *VSphereVolumeResolver) ensureFirstConsumer(ctx context.Context, claim *
 			AutomountServiceAccountToken: ptr.To(false),
 			EnableServiceLinks:           ptr.To(false),
 			RestartPolicy:                core.RestartPolicyNever,
-			Affinity:                     &core.Affinity{NodeAffinity: &core.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: placement}},
+			Affinity:                     selectedNodeAffinity(node),
 			SecurityContext: &core.PodSecurityContext{
 				RunAsNonRoot: ptr.To(true), RunAsUser: ptr.To(int64(qemuGroup)),
 				SeccompProfile: &core.SeccompProfile{Type: core.SeccompProfileTypeRuntimeDefault},
@@ -258,4 +255,12 @@ func (r *VSphereVolumeResolver) ensureFirstConsumer(ctx context.Context, claim *
 		err = liberr.Wrap(err)
 	}
 	return
+}
+
+func selectedNodeAffinity(node string) *core.Affinity {
+	placement := &core.NodeSelector{NodeSelectorTerms: []core.NodeSelectorTerm{{
+		MatchFields: []core.NodeSelectorRequirement{{Key: "metadata.name", Operator: core.NodeSelectorOpIn, Values: []string{node}}},
+	}}}
+
+	return &core.Affinity{NodeAffinity: &core.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: placement}}
 }

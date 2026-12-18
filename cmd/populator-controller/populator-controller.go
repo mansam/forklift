@@ -55,7 +55,6 @@ var populators = map[string]populator{
 	"vsphere-xcopy": {
 		kind:            "VSphereXcopyVolumePopulator",
 		resource:        "vspherexcopyvolumepopulators",
-		controllerFunc:  getVXPopulatorPodArgs,
 		imageVar:        "VSPHERE_COPY_OFFLOAD_POPULATOR_IMAGE",
 		metricsEndpoint: ":8082",
 	},
@@ -159,28 +158,6 @@ func getOpenstackPopulatorPodArgs(rawBlock bool, u *unstructured.Unstructured, _
 	args = append(args, "--cr-name="+openstackPopulator.Name)
 	args = append(args, "--cr-namespace="+openstackPopulator.Namespace)
 
-	return args, nil
-}
-
-func getVXPopulatorPodArgs(_ bool, u *unstructured.Unstructured, pvc corev1.PersistentVolumeClaim) ([]string, error) {
-	var xcopy v1beta1.VSphereXcopyVolumePopulator
-	err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.UnstructuredContent(), &xcopy)
-	if nil != err {
-		return nil, err
-	}
-	args := []string{
-		"--source-vm-id=" + xcopy.Spec.VmId,
-		"--source-vmdk=" + xcopy.Spec.VmdkPath,
-		"--target-namespace=" + xcopy.GetNamespace(),
-		"--cr-name=" + xcopy.Name,
-		"--cr-namespace=" + xcopy.Namespace,
-		"--owner-name=" + pvc.Name,
-		"--secret-name=" + xcopy.Spec.SecretName,
-		"--storage-vendor-product=" + xcopy.Spec.StorageVendorProduct,
-	}
-	if xcopy.Spec.MigrationHost != "" {
-		args = append(args, "--migration-host="+xcopy.Spec.MigrationHost)
-	}
 	return args, nil
 }
 

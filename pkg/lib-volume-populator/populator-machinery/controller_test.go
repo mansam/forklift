@@ -26,18 +26,18 @@ import (
 )
 
 var (
-	xcopyGVR = schema.GroupVersionResource{
+	nutanixGVR = schema.GroupVersionResource{
 		Group:    api.SchemeGroupVersion.Group,
 		Version:  "v1beta1",
-		Resource: api.VSphereXcopyVolumePopulatorResource,
+		Resource: api.NutanixNfsVolumePopulatorResource,
 	}
-	xcopyGK = schema.GroupKind{
+	nutanixGK = schema.GroupKind{
 		Group: api.SchemeGroupVersion.Group,
-		Kind:  api.VSphereXcopyVolumePopulatorKind,
+		Kind:  api.NutanixNfsVolumePopulatorKind,
 	}
 )
 
-// makePVC returns a minimal unbound PVC pointing at a VSphereXcopyVolumePopulator.
+// makePVC returns a minimal unbound PVC pointing at a NutanixNfsVolumePopulator.
 func makePVC(name, namespace, crName, scName string) *corev1.PersistentVolumeClaim {
 	return &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
@@ -50,7 +50,7 @@ func makePVC(name, namespace, crName, scName string) *corev1.PersistentVolumeCla
 			VolumeMode:       ptr.To(corev1.PersistentVolumeBlock),
 			DataSourceRef: &corev1.TypedObjectReference{
 				APIGroup: ptr.To(api.SchemeGroupVersion.Group),
-				Kind:     api.VSphereXcopyVolumePopulatorKind,
+				Kind:     api.NutanixNfsVolumePopulatorKind,
 				Name:     crName,
 			},
 			Resources: corev1.VolumeResourceRequirements{
@@ -62,13 +62,13 @@ func makePVC(name, namespace, crName, scName string) *corev1.PersistentVolumeCla
 	}
 }
 
-// makeCR returns an unstructured VSphereXcopyVolumePopulator with optional sourceHost label and migrationHost spec.
+// makeCR returns an unstructured NutanixNfsVolumePopulator with optional sourceHost label and migrationHost spec.
 func makeCR(name, namespace, sourceHost, migrationHost string) *unstructured.Unstructured {
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(schema.GroupVersionKind{
 		Group:   api.SchemeGroupVersion.Group,
 		Version: "v1beta1",
-		Kind:    api.VSphereXcopyVolumePopulatorKind,
+		Kind:    api.NutanixNfsVolumePopulatorKind,
 	})
 	obj.SetName(name)
 	obj.SetNamespace(namespace)
@@ -141,11 +141,11 @@ func buildController(t *testing.T, maxInFlight int, existingPods []*corev1.Pod,
 		pvLister:          corelisters.NewPersistentVolumeLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})),
 		podLister:         corelisters.NewPodLister(podIndexer),
 		scLister:          storagelisters.NewStorageClassLister(scIndexer),
-		unstLister:        dynamiclister.New(crIndexer, xcopyGVR),
+		unstLister:        dynamiclister.New(crIndexer, nutanixGVR),
 		notifyMap:         make(map[string]*stringSet),
 		cleanupMap:        make(map[string]*stringSet),
 		workqueue:         q,
-		gk:                xcopyGK,
+		gk:                nutanixGK,
 		metrics:           initMetrics(),
 		recorder:          fakeRecorder,
 		maxInFlight:       maxInFlight,
@@ -336,44 +336,10 @@ func TestThrottle_Mixed_WithoutMigrationHost_ThrottlesOnSourceHost(t *testing.T)
 	}
 }
 
-func TestXcopyPriorityClassName_PopulatesPodSpec(t *testing.T) {
-	pvc := makePVC("pvc-1", "test-ns", "cr-1", "test-sc")
-	cr := makeCR("cr-1", "test-ns", "source-host", "")
-	_ = unstructured.SetNestedField(cr.Object, "xcopy-migration", "spec", "priorityClassName")
-	c, fakeClient, _ := buildController(t, 10, nil, []*corev1.PersistentVolumeClaim{pvc}, []*unstructured.Unstructured{cr})
-
-	if err := c.syncPvc(context.Background(), "test-ns/pvc-1", "test-ns", "pvc-1"); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	pod := createdPod(fakeClient)
-	if pod == nil {
-		t.Fatal("expected pod to be created")
-	}
-	if pod.Spec.PriorityClassName != "xcopy-migration" {
-		t.Errorf("expected priorityClassName %q, got %q", "xcopy-migration", pod.Spec.PriorityClassName)
-	}
-}
-
-func TestXcopyPriorityClassName_OmittedLeavesPodSpecUnset(t *testing.T) {
-	pvc := makePVC("pvc-1", "test-ns", "cr-1", "test-sc")
-	cr := makeCR("cr-1", "test-ns", "source-host", "")
-	c, fakeClient, _ := buildController(t, 10, nil, []*corev1.PersistentVolumeClaim{pvc}, []*unstructured.Unstructured{cr})
-
-	if err := c.syncPvc(context.Background(), "test-ns/pvc-1", "test-ns", "pvc-1"); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	pod := createdPod(fakeClient)
-	if pod == nil {
-		t.Fatal("expected pod to be created")
-	}
-	if pod.Spec.PriorityClassName != "" {
-		t.Errorf("expected priorityClassName to be unset, got %q", pod.Spec.PriorityClassName)
-	}
-}
-
 func TestXcopyPriorityClassName_IgnoredByOtherPopulators(t *testing.T) {
 	pvc := makePVC("pvc-1", "test-ns", "cr-1", "test-sc")
 	pvc.Spec.DataSourceRef.Kind = "OvirtVolumePopulator"
+	pvc.Annotations = map[string]string{AnnPopulatorServiceAccount: "custom"}
 	cr := makeCR("cr-1", "test-ns", "source-host", "")
 	_ = unstructured.SetNestedField(cr.Object, "xcopy-migration", "spec", "priorityClassName")
 	c, fakeClient, _ := buildController(t, 10, nil, []*corev1.PersistentVolumeClaim{pvc}, []*unstructured.Unstructured{cr})
@@ -388,6 +354,9 @@ func TestXcopyPriorityClassName_IgnoredByOtherPopulators(t *testing.T) {
 	}
 	if pod.Spec.PriorityClassName != "" {
 		t.Errorf("expected other populator priorityClassName to be unset, got %q", pod.Spec.PriorityClassName)
+	}
+	if pod.Spec.ServiceAccountName != "custom" {
+		t.Fatal("expected the custom service account")
 	}
 }
 
@@ -482,5 +451,20 @@ func TestPopulatorToResource_CoversAllKinds(t *testing.T) {
 		if pr.resource == "" {
 			t.Errorf("populatorToResource[%q] has empty resource", kind)
 		}
+	}
+}
+
+func TestVSpherePublicResourcesCannotDispatch(t *testing.T) {
+	pvc := makePVC("disk", "test-ns", "disk", "test-sc")
+	cr := makeCR("disk", "test-ns", "source", "")
+	c, kube, _ := buildController(t, 10, nil, []*corev1.PersistentVolumeClaim{pvc}, []*unstructured.Unstructured{cr})
+	c.gk.Kind = api.VSphereXcopyVolumePopulatorKind
+	pvc.Spec.DataSourceRef.Kind = api.VSphereXcopyVolumePopulatorKind
+	cr.SetKind(api.VSphereXcopyVolumePopulatorKind)
+	if err := c.syncPvc(context.Background(), "pvc/test-ns/disk", "test-ns", "disk"); err != nil {
+		t.Fatal(err)
+	}
+	if len(kube.Actions()) != 0 {
+		t.Fatal("generic reconciler must never dispatch a vSphere populator")
 	}
 }
