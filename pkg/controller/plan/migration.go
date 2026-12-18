@@ -1297,11 +1297,12 @@ func (r *Migration) execute(vm *plan.VMStatus) (err error) {
 
 			// Wait for the DataVolume to adopt the PVC before proceeding
 			if r.builder.SupportsVolumePopulators() && r.Plan.IsWarm() {
-				var pvcs []*core.PersistentVolumeClaim
-				pvcs, err = r.kubevirt.getPVCs(vm.Ref)
-				if err != nil {
-					r.Log.Error(err, "error getting PVCs on VM", "vm", vm.Name)
-					return
+				pvcs := populatorPVCs
+				if !offload.Enabled(r.Map.Storage) {
+					pvcs, err = r.kubevirt.getPVCs(vm.Ref)
+					if err != nil {
+						return
+					}
 				}
 				for _, pvc := range pvcs {
 					owners := pvc.GetOwnerReferences()
@@ -1321,6 +1322,10 @@ func (r *Migration) execute(vm *plan.VMStatus) (err error) {
 						if err != nil {
 							r.Log.Error(err, "error getting matching DataVolume for PVC", "pvc", pvc.Name)
 							return
+						}
+						if offload.Enabled(r.Map.Storage) && (dataVolume.Name != pvc.Name || dataVolume.UID != owner.UID ||
+							dataVolume.Spec.Source == nil || dataVolume.Spec.Source.VDDK == nil || dataVolume.Spec.Source.VDDK.SecretRef != pvc.Annotations[base.AnnSecret]) {
+							return liberr.New("warm offload claim adoption does not match the registered importer")
 						}
 						if dataVolume.Annotations == nil {
 							dataVolume.Annotations = make(map[string]string)

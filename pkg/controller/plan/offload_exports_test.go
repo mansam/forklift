@@ -43,10 +43,12 @@ type offloadInventory struct {
 	host model.Host
 }
 
+// VM returns the synthetic VM.
 func (i *offloadInventory) VM(_ *ref.Ref) (any, error) {
 	return &i.vm, nil
 }
 
+// Find loads a supported inventory object.
 func (i *offloadInventory) Find(obj any, _ ref.Ref) error {
 	switch dst := obj.(type) {
 	case *model.VM:
@@ -61,10 +63,12 @@ func (i *offloadInventory) Find(obj any, _ ref.Ref) error {
 	return nil
 }
 
+// List is a NO-OP for this inventory.
 func (i *offloadInventory) List(_ any, _ ...webbase.Param) error {
 	return nil
 }
 
+// Get loads the requested inventory object by ID.
 func (i *offloadInventory) Get(obj any, id string) error {
 	return i.Find(obj, ref.Ref{ID: id})
 }
@@ -171,13 +175,13 @@ var _ = Describe("vSphere offload credential exports", func() {
 						}
 						return nil
 					}
-					switch obj.(type) {
+					switch obj := obj.(type) {
 					case *api.VSphereXcopyVolumePopulator:
 						if interruptKind == "data source" {
 							return errors.New("registration interrupted")
 						}
 					case *core.ConfigMap:
-						if interruptKind == "work" && obj.(*core.ConfigMap).Immutable != nil {
+						if interruptKind == "work" && obj.Immutable != nil {
 							return errors.New("registration interrupted")
 						}
 					case *core.Secret:
@@ -547,31 +551,69 @@ var _ = Describe("vSphere offload credential exports", func() {
 			}))
 		})
 
-		It("uses the Provider endpoint when the Host login cannot be exported", func() {
-			dvs, err := k.DataVolumes(vm)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(dvs).To(HaveLen(1))
-			Expect(dvs[0].Spec.Source.VDDK.URL).To(Equal("https://vc.example/sdk"))
-			Expect(dvs[0].Spec.Source.VDDK.Thumbprint).To(Equal("vc-thumbprint"))
-			Expect(writes).To(HaveLen(1))
-			Expect(writes[0].Data).To(Equal(map[string][]byte{
-				"accessKeyId": []byte("vc-user"), "secretKey": []byte("vc-password"),
-			}))
-		})
-
 		Context("when preparing a warm PVC", func() {
 			BeforeEach(func() {
 				// Keep the optional datastore lookup local.
 				Expect(k.Get(context.TODO(), client.ObjectKeyFromObject(k.Source.Provider), k.Source.Provider)).To(Succeed())
 				k.Source.Provider.Spec.URL = "https://127.0.0.1:0/sdk"
 				Expect(k.Update(context.TODO(), k.Source.Provider)).To(Succeed())
-				stopAfterPVC = errors.New("interrupted after PVC creation")
+
 			})
 
+			It("uses the Provider endpoint when the Host login cannot be exported", func() {
+				_, err := k.PopulatorVolumes(vm.Ref)
+				Expect(err).NotTo(HaveOccurred())
+				writes = nil
+				dvs, err := k.DataVolumes(vm)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(dvs).To(HaveLen(1))
+				Expect(dvs[0].Spec.Source.VDDK.URL).To(Equal("https://127.0.0.1:0/sdk"))
+				Expect(dvs[0].Spec.Source.VDDK.Thumbprint).To(Equal("vc-thumbprint"))
+				Expect(writes).To(HaveLen(1))
+				Expect(writes[0].Data).To(Equal(map[string][]byte{
+					"accessKeyId": []byte("vc-user"), "secretKey": []byte("vc-password"),
+				}))
+			})
+
+			It("uses only the authorized Host login and its endpoint for CDI", func() {
+				delete(allowed, client.ObjectKeyFromObject(k.Source.Secret))
+				allowed[client.ObjectKeyFromObject(login)] = true
+				_, err := k.PopulatorVolumes(vm.Ref)
+				Expect(err).NotTo(HaveOccurred())
+				writes = nil
+				dvs, err := k.DataVolumes(vm)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(dvs).To(HaveLen(1))
+				Expect(dvs[0].Spec.Source.VDDK.URL).To(Equal("https://192.0.2.1/sdk"))
+				Expect(dvs[0].Spec.Source.VDDK.Thumbprint).To(Equal("esxi-thumbprint"))
+				Expect(writes).To(HaveLen(1))
+				Expect(writes[0].Data).To(Equal(map[string][]byte{
+					"accessKeyId": []byte("esxi-user"), "secretKey": []byte("esxi-password"),
+				}))
+			})
+			It("refuses an importer recreated under the registered name", func() {
+				pvcs, err := k.PopulatorVolumes(vm.Ref)
+				Expect(err).NotTo(HaveOccurred())
+				replacement := &core.Secret{ObjectMeta: meta.ObjectMeta{Namespace: "target", Name: pvcs[0].Annotations[planbase.AnnSecret]}}
+				Expect(k.Delete(context.TODO(), replacement)).To(Succeed())
+				Expect(k.Create(context.TODO(), replacement)).To(Succeed())
+				writes = nil
+				_, err = k.DataVolumes(vm)
+				Expect(err).To(HaveOccurred())
+				Expect(writes).To(BeEmpty())
+			})
+			It("refuses an edited CDI login reference on the registered claim", func() {
+				pvcs, err := k.PopulatorVolumes(vm.Ref)
+				Expect(err).NotTo(HaveOccurred())
+				pvcs[0].Annotations[planbase.AnnSecret] = "different"
+				Expect(k.Update(context.TODO(), pvcs[0])).To(Succeed())
+				_, err = k.DataVolumes(vm)
+				Expect(err).To(HaveOccurred())
+			})
 			It("prepares one host-aware CDI import Secret before the PVC and reuses it on adoption", func() {
 				allowed[client.ObjectKeyFromObject(login)] = true
 				_, err := k.PopulatorVolumes(vm.Ref)
-				Expect(err).To(MatchError(ContainSubstring(stopAfterPVC.Error())))
+				Expect(err).NotTo(HaveOccurred())
 				pvcs := &core.PersistentVolumeClaimList{}
 				Expect(k.List(context.TODO(), pvcs, client.InNamespace("target"))).To(Succeed())
 				Expect(pvcs.Items).To(HaveLen(1))
@@ -583,6 +625,23 @@ var _ = Describe("vSphere offload credential exports", func() {
 				Expect(k.Get(context.TODO(), key, secret)).To(Succeed())
 				expected := map[string][]byte{"accessKeyId": []byte("esxi-user"), "secretKey": []byte("esxi-password")}
 				Expect(secret.Data).To(Equal(expected))
+				decoy := pvc.DeepCopy()
+				decoy.Name = "unrelated-claim"
+				decoy.ResourceVersion, decoy.UID = "", ""
+				Expect(k.Create(context.TODO(), decoy)).To(Succeed())
+				pvc.Labels = nil
+				pvc.Annotations["copy-offload"] = "swapped"
+				Expect(k.Update(context.TODO(), &pvc)).To(Succeed())
+				other := secret.DeepCopy()
+				other.Name = "unrelated-importer"
+				other.ResourceVersion, other.UID = "", ""
+				other.Data = nil
+				Expect(k.Create(context.TODO(), other)).To(Succeed())
+				secret.Labels = nil
+				Expect(k.Update(context.TODO(), secret)).To(Succeed())
+				writes = nil
+				_, err = k.PopulatorVolumes(vm.Ref)
+				Expect(err).NotTo(HaveOccurred())
 				for range 2 {
 					dvs, dvErr := k.DataVolumes(vm)
 					Expect(dvErr).NotTo(HaveOccurred())
@@ -593,9 +652,15 @@ var _ = Describe("vSphere offload credential exports", func() {
 				}
 				for _, s := range writes {
 					if s.Namespace == "target" {
+						Expect(s.Name).To(Equal(key.Name))
 						Expect(s.Data).To(Equal(expected))
 					}
 				}
+				Expect(k.Delete(context.TODO(), &pvc)).To(Succeed())
+				pvc.UID, pvc.ResourceVersion = "", ""
+				Expect(k.Create(context.TODO(), &pvc)).To(Succeed())
+				_, err = k.DataVolumes(vm)
+				Expect(err).To(HaveOccurred())
 			})
 		})
 		Context("when using a Provider login instead of a restricted Host", func() {
@@ -625,7 +690,7 @@ var _ = Describe("vSphere offload credential exports", func() {
 				k.Source.Provider.Spec.URL = url.String()
 				Expect(k.Update(ctx, k.Source.Provider)).To(Succeed())
 				k.Source.Secret.Data["insecureSkipVerify"] = []byte("true")
-				stopAfterPVC = errors.New("interrupted after PVC creation")
+
 			})
 
 			It("resolves the base and next incremental checkpoint on the Provider", func() {
@@ -641,7 +706,7 @@ var _ = Describe("vSphere offload credential exports", func() {
 				base := snapshot("base")
 				vm.Warm.Precopies = []planapi.Precopy{{Snapshot: base, Deltas: []planapi.DiskDelta{{Disk: "[ds] guest/disk.vmdk", DeltaID: "delta-1"}}}}
 				_, err := k.PopulatorVolumes(vm.Ref)
-				Expect(err).To(MatchError(ContainSubstring(stopAfterPVC.Error())))
+				Expect(err).NotTo(HaveOccurred())
 				pvcs := &core.PersistentVolumeClaimList{}
 				Expect(k.List(ctx, pvcs, client.InNamespace("target"))).To(Succeed())
 				Expect(pvcs.Items).To(HaveLen(1))
@@ -653,6 +718,10 @@ var _ = Describe("vSphere offload credential exports", func() {
 				Expect(err).NotTo(HaveOccurred())
 				DeferCleanup(provider.Close)
 				Expect(provider.SetCheckpoints(vm.Ref, vm.Warm.Precopies, dvs, false, k.loadHosts)).To(Succeed())
+				retry, err := k.DataVolumes(vm)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(retry[0].Name).To(Equal(dvs[0].Name))
+				Expect(retry[0].Spec.Source.VDDK.SecretRef).To(Equal(dvs[0].Spec.Source.VDDK.SecretRef))
 				next := snapshot("next")
 				vm.Warm.Precopies = append(vm.Warm.Precopies, planapi.Precopy{Snapshot: next})
 				Expect(provider.SetCheckpoints(vm.Ref, vm.Warm.Precopies, dvs, false, k.loadHosts)).To(Succeed())
@@ -660,19 +729,6 @@ var _ = Describe("vSphere offload credential exports", func() {
 			})
 		})
 
-		It("uses only the authorized Host login and its endpoint for CDI", func() {
-			delete(allowed, client.ObjectKeyFromObject(k.Source.Secret))
-			allowed[client.ObjectKeyFromObject(login)] = true
-			dvs, err := k.DataVolumes(vm)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(dvs).To(HaveLen(1))
-			Expect(dvs[0].Spec.Source.VDDK.URL).To(Equal("https://192.0.2.1/sdk"))
-			Expect(dvs[0].Spec.Source.VDDK.Thumbprint).To(Equal("esxi-thumbprint"))
-			Expect(writes).To(HaveLen(1))
-			Expect(writes[0].Data).To(Equal(map[string][]byte{
-				"accessKeyId": []byte("esxi-user"), "secretKey": []byte("esxi-password"),
-			}))
-		})
 	})
 
 	Context("when a disk-unlock reference names the Provider login", func() {

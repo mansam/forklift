@@ -24,6 +24,7 @@ import (
 	planbase "github.com/kubev2v/forklift/pkg/controller/plan/adapter/base"
 	plancontext "github.com/kubev2v/forklift/pkg/controller/plan/context"
 	"github.com/kubev2v/forklift/pkg/controller/plan/offload"
+	"github.com/kubev2v/forklift/pkg/controller/plan/offload/work"
 	utils "github.com/kubev2v/forklift/pkg/controller/plan/util"
 	"github.com/kubev2v/forklift/pkg/controller/provider/model/vsphere"
 	"github.com/kubev2v/forklift/pkg/controller/provider/web"
@@ -848,34 +849,7 @@ func (r *Builder) DataVolumes(vmRef ref.Ref, secret *core.Secret, _ *core.Config
 	if err != nil {
 		return
 	}
-	// For storage offload warm migrations, match this DataVolume to the
-	// existing PVC via the backing file name.
-	var pvcMap map[string]core.PersistentVolumeClaim
-	if r.Plan.IsWarm() && r.SupportsVolumePopulators() {
-		pvcs := &core.PersistentVolumeClaimList{}
-		err = r.Destination.List(
-			context.TODO(),
-			pvcs,
-			&client.ListOptions{
-				Namespace: r.Plan.Spec.TargetNamespace,
-				LabelSelector: labels.SelectorFromSet(map[string]string{
-					"vmID":      vmRef.ID,
-					"migration": string(r.Migration.UID),
-				}),
-			},
-		)
-		if err != nil {
-			err = liberr.Wrap(err)
-			return
-		}
-
-		pvcMap = make(map[string]core.PersistentVolumeClaim)
-		for _, pvc := range pvcs.Items {
-			if copyOffload, present := pvc.Annotations["copy-offload"]; present && copyOffload != "" {
-				pvcMap[baseVolume(copyOffload, r.Plan.IsWarm())] = pvc
-			}
-		}
-	}
+	warmOffload := r.Plan.IsWarm() && r.SupportsVolumePopulators()
 
 	// Sort disks by bus, so we can match the disk index to the boot order.
 	// Important: need to match order in mapDisks method
@@ -972,11 +946,11 @@ func (r *Builder) DataVolumes(vmRef ref.Ref, secret *core.Secret, _ *core.Config
 		//       matching the disk and PVC index.
 		dv.Annotations[planbase.AnnDiskIndex] = fmt.Sprintf("%d", diskIndex)
 
-		if pvcMap != nil && dvSource.VDDK != nil {
-			// In a warm migration with storage offload, the PVC has already been created with
-			// the name template. Copy the result to the DataVolume so it can adopt the PVC.
-			if pvc, present := pvcMap[dvSource.VDDK.BackingFile]; present {
-				dv.Name = pvc.Name
+		plugin := mapped.OffloadPlugin
+		if warmOffload && dvSource.VDDK != nil && plugin != nil && (plugin.VSphereXcopyPluginConfig != nil || plugin.VSphereNfsCopyPluginConfig != nil) && !r.csiDisks[vmRef.ID][disk.Key] {
+			dv.Name, err = r.getWarmClaim(vmRef.ID, disk.Key, dvSource.VDDK)
+			if err != nil {
+				return
 			}
 		} else {
 			if err = r.setPVCNameFromTemplate(&dv.ObjectMeta, vm, diskIndex, disk); err != nil {
@@ -1003,6 +977,43 @@ func (r *Builder) DataVolumes(vmRef ref.Ref, secret *core.Secret, _ *core.Config
 	}
 
 	return
+}
+
+func (r *Builder) getWarmClaim(vmID string, diskKey int32, source *cdi.DataVolumeSourceVDDK) (name string, err error) {
+	ctx := context.TODO()
+	disk := work.Record{Migration: work.Ref(r.Migration), Spec: api.VSphereXcopyVolumePopulatorSpec{VmId: vmID}, DiskKey: diskKey}
+	association := &core.ConfigMap{}
+	reader := offload.LiveReader(r.Client)
+	err = reader.Get(ctx, client.ObjectKey{Namespace: settings.ControllerNamespace(), Name: disk.AssociationName()}, association)
+	if err != nil {
+		return "", liberr.Wrap(err)
+	}
+	var record work.Record
+	if association.DeletionTimestamp != nil || json.Unmarshal([]byte(association.Data["disk"]), &record) != nil ||
+		record.Plan != work.Ref(r.Plan) || record.Migration != disk.Migration || record.Spec.VmId != vmID || record.DiskKey != diskKey ||
+		record.Target.Namespace != r.Plan.Spec.TargetNamespace || record.Spec.VmdkPath != source.BackingFile || record.TargetUID == "" {
+		return "", liberr.New("invalid warm disk registration")
+	}
+	cm := &core.ConfigMap{}
+	err = reader.Get(ctx, client.ObjectKey{Namespace: association.Namespace, Name: work.Name(record.TargetUID)}, cm)
+	if err != nil {
+		return "", liberr.Wrap(err)
+	}
+	registered, err := work.Parse(cm)
+	if err != nil || registered != record || cm.DeletionTimestamp != nil || string(cm.UID) != association.Data["workUID"] {
+		return "", liberr.New("warm disk registration changed")
+	}
+	claim := &core.PersistentVolumeClaim{}
+	err = offload.LiveReader(r.Destination.Client).Get(ctx, record.Target, claim)
+	if err != nil {
+		return "", liberr.Wrap(err)
+	}
+	if record.ValidatePVC(claim) != nil || claim.Annotations[planbase.AnnSecret] != source.SecretRef ||
+		claim.Annotations[planbase.AnnEndpoint] != source.URL || claim.Annotations[planbase.AnnThumbprint] != source.Thumbprint ||
+		claim.Annotations[planbase.AnnImportBackingFile] != source.BackingFile {
+		return "", liberr.New("warm disk claim or importer settings changed")
+	}
+	return claim.Name, nil
 }
 
 func (r *Builder) nbdConnectionsForVM(vmRef ref.Ref) (map[string]string, error) {

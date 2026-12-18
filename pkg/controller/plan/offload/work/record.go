@@ -46,6 +46,7 @@ type Record struct {
 	Source, Destination               Reference
 	Target                            types.NamespacedName
 	TargetUID, DataSourceUID          types.UID
+	Importer                          Reference
 	Spec                              api.VSphereXcopyVolumePopulatorSpec
 	DiskKey                           int32
 	SourceHost, NAA                   string
@@ -169,6 +170,10 @@ func Status(cm *core.ConfigMap) (status api.VSphereXcopyVolumePopulatorStatus) {
 
 // AssociationName identifies a disk independently of the target name or UID.
 func (r *Record) AssociationName() string {
+	if r.Importer.Namespace != "" && r.Target.Name == "" {
+		hash := sha256.Sum256([]byte(fmt.Sprintf("%s/%s", r.Migration.UID, r.Spec.VmId)))
+		return fmt.Sprintf("%simporter-%x", DiskPrefix, hash[:16])
+	}
 	hash := sha256.Sum256([]byte(fmt.Sprintf("%s/%s/%d", r.Migration.UID, r.Spec.VmId, r.DiskKey)))
 	return fmt.Sprintf("%s%x", DiskPrefix, hash[:16])
 }

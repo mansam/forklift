@@ -36,6 +36,7 @@ import (
 	"github.com/kubev2v/forklift/pkg/controller/plan/ensurer"
 	migbase "github.com/kubev2v/forklift/pkg/controller/plan/migrator/base"
 	"github.com/kubev2v/forklift/pkg/controller/plan/offload"
+	"github.com/kubev2v/forklift/pkg/controller/plan/offload/work"
 	"github.com/kubev2v/forklift/pkg/controller/plan/util"
 	hvmodel "github.com/kubev2v/forklift/pkg/controller/provider/model/hyperv"
 	"github.com/kubev2v/forklift/pkg/controller/provider/web"
@@ -2331,12 +2332,65 @@ func (r *KubeVirt) DeleteVM(vm *plan.VMStatus) (err error) {
 	return
 }
 
-func (r *KubeVirt) ensureImporterSecret(vmRef ref.Ref) (*core.Secret, error) {
+func (r *KubeVirt) ensureImporterSecret(vmRef ref.Ref) (secret *core.Secret, err error) {
 	labels := r.vmLabels(vmRef)
 	labels[kDV] = "true"
-	return r.ensureSecret(vmRef, r.secretDataSetterForCDI(vmRef), labels)
+	if !r.Plan.IsWarm() || !offload.Enabled(r.Map.Storage) {
+		return r.ensureSecret(vmRef, r.secretDataSetterForCDI(vmRef), labels)
+	}
+	desired, err := r.secret(vmRef, r.secretDataSetterForCDI(vmRef), labels)
+	if err != nil {
+		return
+	}
+	// The controller-created CDI Secret lives in a tenant namespace. Keep
+	// its create response identity with the other protected registrations.
+	record := work.Record{Version: work.Version, Plan: work.Ref(r.Plan), Migration: work.Ref(r.Migration),
+		Spec: api.VSphereXcopyVolumePopulatorSpec{VmId: vmRef.ID}, Importer: work.Reference{Namespace: desired.Namespace}}
+	registration := &core.ConfigMap{ObjectMeta: meta.ObjectMeta{Name: record.AssociationName(), Namespace: settings.ControllerNamespace()}}
+	ctx := context.TODO()
+	err = offload.LiveReader(r.Client).Get(ctx, client.ObjectKeyFromObject(registration), registration)
+	if k8serr.IsNotFound(err) {
+		err = r.Destination.Create(ctx, desired)
+		if err != nil || desired.UID == "" {
+			return nil, liberr.New("could not create the CDI importer Secret")
+		}
+		record.Importer = work.Ref(desired)
+		data, encodeErr := json.Marshal(record)
+		if encodeErr != nil {
+			return nil, liberr.Wrap(encodeErr)
+		}
+		registration.Data = map[string]string{"disk": string(data)}
+		immutable := true
+		registration.Immutable = &immutable
+		err = r.Create(ctx, registration)
+		if err != nil {
+			return nil, liberr.Wrap(err)
+		}
+		return desired, nil
+	}
+	if err != nil {
+		return nil, liberr.Wrap(err)
+	}
+	var existing work.Record
+	if json.Unmarshal([]byte(registration.Data["disk"]), &existing) != nil || registration.DeletionTimestamp != nil ||
+		existing.Version != record.Version || existing.Plan != record.Plan || existing.Migration != record.Migration || existing.Spec.VmId != vmRef.ID ||
+		existing.Importer.Namespace != desired.Namespace || existing.Importer.Name == "" || existing.Importer.UID == "" {
+		return nil, liberr.New("invalid CDI importer registration")
+	}
+	secret = &core.Secret{}
+	err = offload.LiveReader(r.Destination.Client).Get(ctx, client.ObjectKey{Namespace: desired.Namespace, Name: existing.Importer.Name}, secret)
+	if err != nil || secret.UID != existing.Importer.UID || secret.DeletionTimestamp != nil {
+		return nil, liberr.New("registered CDI importer Secret changed")
+	}
+	secret.Data, secret.StringData = desired.Data, desired.StringData
+	err = r.Destination.Update(ctx, secret)
+	if err != nil {
+		return nil, liberr.New("could not refresh CDI importer credentials")
+	}
+	return
 }
 
+// DataVolumes builds DataVolumes using the authorized importer credentials.
 func (r *KubeVirt) DataVolumes(vm *plan.VMStatus) (dataVolumes []cdi.DataVolume, err error) {
 	secret, err := r.ensureImporterSecret(vm.Ref)
 	if err != nil {
@@ -2364,10 +2418,10 @@ func (r *KubeVirt) DataVolumes(vm *plan.VMStatus) (dataVolumes []cdi.DataVolume,
 func (r *KubeVirt) PopulatorVolumes(vmRef ref.Ref) (pvcs []*core.PersistentVolumeClaim, err error) {
 	annotations := ensurer.EnsurePVCAnnotations(nil)
 	if r.Plan.IsSourceProviderVSphere() {
-		if err = r.ValidateOffload(); err != nil {
-			return
-		}
 		if r.Plan.IsWarm() {
+			if err = r.ValidateOffload(); err != nil {
+				return
+			}
 			importer, importErr := r.ensureImporterSecret(vmRef)
 			if importErr != nil {
 				return nil, importErr
@@ -4326,7 +4380,7 @@ func (r *KubeVirt) podVolumeMounts(vmVolumes []cnv.Volume, vddkConfigmap *core.C
 			EmptyDir: &core.EmptyDirVolumeSource{},
 		},
 	})
-	if vm.LUKS.Name != "" && !(offload.Enabled(r.Map.Storage) && vm.NbdeClevis) {
+	if vm.LUKS.Name != "" && (!offload.Enabled(r.Map.Storage) || !vm.NbdeClevis) {
 		sourceNS := r.Plan.Namespace
 		if offload.Enabled(r.Map.Storage) {
 			sourceNS = cmp.Or(vm.LUKS.Namespace, sourceNS)
